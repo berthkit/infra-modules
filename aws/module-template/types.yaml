@@ -1,0 +1,4 @@
+# The resource types of the module in each mode, sorted; equal to the types in the code.
+managed: []
+data: []
+ephemeral: []

@@ -1,0 +1,78 @@
+[project]
+name = "infra-modules"
+version = "0.0.0"
+description = "OpenTofu modules for berthkit, and modcheck, the offline checks every module passes."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    # The tool these modules are written for, pinned by the full commit. modcheck takes the
+    # forbidden types, the Scaleway key pattern and the tool lock from it, only in
+    # src/modcheck/agent.py. Bump order: docs/conventions.md, "Versions".
+    "berthkit @ git+https://github.com/berthkit/infra-agent@34dc4374d39ed03aadea2e65bbdc6bc1cc4e6c01",
+    "ruamel-yaml>=0.19.1,<0.20",  # types.yaml; the range of berthkit
+]
+
+[project.scripts]
+modcheck = "modcheck.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv]
+required-version = ">=0.13.7,<0.14"
+# Every locked version equals the uv.lock of berthkit at the pinned commit; these are the
+# transitive ones a fresh resolution would otherwise move.
+constraint-dependencies = [
+    "annotated-doc==0.0.5",
+    "librt==0.16.0",
+    "markdown-it-py==4.2.0",
+    "packaging==26.3",
+    "pydantic==2.14.2",
+    "pydantic-core==2.50.2",
+    "urllib3==2.8.0",
+]
+
+[tool.uv.build-backend]
+module-name = "modcheck"
+
+[dependency-groups]
+# The versions of the uv.lock of berthkit at the pinned commit.
+dev = [
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "ruff==0.17.3",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "S", "PTH", "PLW1514", "T20"]
+preview = true
+explicit-preview-rules = true
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+# The one place that starts processes: argument lists, no shell, a timeout (plan WP1).
+"src/modcheck/isolation.py" = ["S603"]
+# The command line prints the report.
+"src/modcheck/cli.py" = ["T20"]
+
+[tool.ruff.format]
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+warn_unreachable = true
+files = ["src", "tests"]
+
+[tool.pytest]
+testpaths = ["tests"]
+strict = true
+filterwarnings = ["error"]
+addopts = ["-ra"]
+markers = ["tools: runs the pinned tools; needs --bin-dir and --cache"]

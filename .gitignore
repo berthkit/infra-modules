@@ -1,0 +1,24 @@
+# Python
+.venv*/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+dist/
+build/
+
+# OpenTofu state, locks and plans (never committed). The checks run on a copy of each
+# module, so none of these should appear here; the entries are a second line of defence.
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tflock
+plan.bin
+plan.json
+*.tfplan
+
+# Secrets
+.env
+.env.*

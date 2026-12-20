@@ -1,0 +1,13 @@
+# gitleaks configuration: the default rules and a rule for Scaleway access keys, which the
+# default rules of gitleaks do not have. The pattern is SCALEWAY_ACCESS_KEY of berthkit
+# (infra.domain.tenancy.secrets); tests/test_repository.py checks the whole file
+# against it, so the rules stay equal to those of berthkit/infra-agent.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "scaleway-access-key"
+description = "Scaleway access key (SCW and 17 characters)"
+regex = '''\b(SCW[A-Z0-9]{17})\b'''
+keywords = ["scw"]
