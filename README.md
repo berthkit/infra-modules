@@ -35,7 +35,7 @@ tool lock.
 uv sync --locked
 export TFLINT_PLUGIN_DIR=<cache>/tflint-plugins   # PowerShell: $env:TFLINT_PLUGIN_DIR = ...
 uv run infra tools install --bin-dir <bin>        # network: the pinned tools, and Checkov
-uv run modcheck prepare --bin-dir <bin> --cache <cache>   # network: the provider mirror
+uv run modcheck prepare --bin-dir <bin> --cache <cache>   # network: mirror, service reference
 uv run modcheck check --bin-dir <bin> --cache <cache>     # no network
 ```
 
@@ -43,6 +43,10 @@ uv run modcheck check --bin-dir <bin> --cache <cache>     # no network
 installed all the same, and modcheck finds them with `--bin-dir`. Checkov goes to
 `%LOCALAPPDATA%\infra` (Windows) or `$XDG_DATA_HOME/infra` (`~/.local/share/infra`), so
 run `check` with the same data directory. `<cache>` takes about 1 GB (the provider mirror and the plugin cache).
+`prepare` also fetches the AWS service reference without credentials, one file per service
+prefix and the global condition keys from `https://servicereference.us-east-1.amazonaws.com/`,
+to `<cache>/service-reference/`; `check` reads it offline, prints its `SOURCE` lines first
+and ends with code 1 without it. Both refuse a `<cache>` inside the repository.
 
 `check` takes every module under `aws/` and `scaleway/`, or the modules given as
 `<platform>/<name>`; `--repo <path>` checks another tree (for example `tests/fixtures`).
