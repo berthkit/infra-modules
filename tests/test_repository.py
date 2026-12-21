@@ -77,14 +77,18 @@ def test_another_opa_is_an_error(tmp_path: Path, out: str) -> None:
         check_opa(runner, ["conftest"], tmp_path)
 
 
-# Every way to start a process; only isolation.py may (plan WP1).
+# Every way to start a process; only isolation.py may (plan WP1), and package_check.py of
+# release.yml, which runs git (the tests of package_check.py run git through it).
 STARTS = r"subprocess|pty|multiprocessing|asyncio\.create_subprocess_\w+"
 STARTS += r"|os\.(system|popen|startfile|spawn\w*|exec\w*|posix_spawn\w*|fork\w*)"
 
 
 def test_processes_start_only_in_isolation() -> None:
     users = set()
-    for path in sorted((ROOT / "src").rglob("*.py")) + sorted((ROOT / "tests").glob("*.py")):
+    scripts = sorted((ROOT / ".github" / "scripts").glob("*.py"))
+    for path in (
+        sorted((ROOT / "src").rglob("*.py")) + sorted((ROOT / "tests").glob("*.py")) + scripts
+    ):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
             if isinstance(node, ast.ImportFrom):
@@ -93,7 +97,7 @@ def test_processes_start_only_in_isolation() -> None:
                 names = [f"{node.value.id}.{node.attr}"]
             if any(re.fullmatch(STARTS, name) for name in names):
                 users.add(path.relative_to(ROOT).as_posix())
-    assert users == {"src/modcheck/isolation.py"}
+    assert users == {"src/modcheck/isolation.py", ".github/scripts/package_check.py"}
 
 
 GITLEAKS: dict[str, Any] = {

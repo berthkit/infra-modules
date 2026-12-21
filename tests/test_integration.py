@@ -8,6 +8,7 @@ tmp_path and the closed port.
 """
 
 import json
+import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -65,6 +66,16 @@ def test_the_valid_bucket_fixture_passes(
 ) -> None:
     assert run(tool_dirs, "--repo", str(ROOT / "tests" / "fixtures"), "aws/valid-bucket") == 0
     assert capsys.readouterr().out.count(" exit 0") == 7
+
+
+def test_an_unpacked_package_without_git_passes(
+    tool_dirs: tuple[Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # release.yml runs modcheck on the unpacked zip of git archive, which has no .git.
+    shutil.copytree(ROOT / "aws/module-template", tmp_path / "aws/module-template")
+    assert not (tmp_path / ".git").exists()
+    assert run(tool_dirs, "--repo", str(tmp_path), "aws/module-template") == 0
+    assert "modcheck: 1 modules, 0 findings, 0 errors" in capsys.readouterr().out
 
 
 def encryption(marker: Path) -> str:

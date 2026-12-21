@@ -42,12 +42,16 @@ dev = [
     "mypy==2.4.1",
     "pytest==9.2.0",
     "ruff==0.17.3",
+    "zizmor==1.32.0",  # .github/workflows, offline (ci.yml, lint)
 ]
 
 [tool.ruff]
 target-version = "py314"
 line-length = 100
 src = ["src", "tests"]
+
+# The scripts of the workflows run on the system python3 of the runner (3.12).
+per-file-target-version = { ".github/scripts/**" = "py312" }
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "S", "PTH", "PLW1514", "T20"]
@@ -60,6 +64,8 @@ explicit-preview-rules = true
 "src/modcheck/isolation.py" = ["S603"]
 # The command line prints the report.
 "src/modcheck/cli.py" = ["T20"]
+# The scripts of the workflows print their report.
+".github/scripts/*.py" = ["T20"]
 
 [tool.ruff.format]
 line-ending = "lf"
@@ -68,7 +74,7 @@ line-ending = "lf"
 python_version = "3.14"
 strict = true
 warn_unreachable = true
-files = ["src", "tests"]
+files = ["src", "tests", ".github/scripts"]
 
 [tool.pytest]
 testpaths = ["tests"]
