@@ -1,0 +1,253 @@
+# Publishes the module of a tag <aws|scaleway>/<name>/vX.Y.Z as an OpenTofu module package
+# in GHCR, with a SLSA provenance attestation. Only a tag push starts
+# it; the ruleset of module tags lets only the admin role create one, and the environment
+# release waits for a person's approval in the browser.
+# GitHub takes this file from the tagged commit, so its checks catch mistakes, not a
+# changed file: berthkit takes a package only when its commit is on main and its
+# attestation names this file (CONTRIBUTING.md, Releases). Keep the name release.yml:
+# it is part of the attestation every module lock checks.
+# The package is the tree of the tagged commit (git archive): the zip is unpacked,
+# compared file by file with the commit, checked by modcheck, and that same zip is
+# pushed. The OCI tag is the git tag with / as _ (an OCI tag has no /); an OCI tag that
+# exists with another digest fails the run instead of moving. A release is never deleted.
+# Actions are pinned by commit SHA; no cache in this job.
+name: release
+
+on:
+  push:
+    tags:
+      - "aws/*/v*"
+      - "scaleway/*/v*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    name: publish
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      packages: write # push the package
+      id-token: write # the Sigstore certificate of the attestation
+      attestations: write # store the attestation
+      artifact-metadata: write # the storage record of the attestation
+    env:
+      GIT_TAG: ${{ github.ref_name }}
+      # The contract with the module lock of berthkit: the tag, matched in full before any
+      # use, the repository of the package and the signer of its attestation.
+      TAG_PATTERN: '^(aws|scaleway)/[a-z0-9][a-z0-9-]{1,62}/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+      OCI_REPOSITORY: ghcr.io/berthkit/infra-modules
+      REPOSITORY: berthkit/infra-modules
+      SIGNER_WORKFLOW: berthkit/infra-modules/.github/workflows/release.yml
+      ARTIFACT_TYPE: application/vnd.opentofu.modulepkg
+      # The one zip of the package, in $RUNNER_TEMP/release: git archive writes it, every
+      # later step reads it under this name.
+      PACKAGE: module.zip
+      # The uv archive setup-uv downloads on this runner and its sha256 from the release's
+      # sha256.sum (uv 0.13.7, the values of ci.yml of berthkit, read 2026-12-21).
+      INFRA_UV_ARCHIVE: uv-x86_64-unknown-linux-gnu.tar.gz
+      INFRA_UV_SHA256: "c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83"
+      # ORAS 1.5.0 (released 2026-12-16): sha256 of oras_1.5.0_linux_amd64.tar.gz from
+      # oras_1.5.0_checksums.txt, and the workflow that signed its attestation, both read
+      # 2026-12-20 and 2026-12-21 (gh attestation verify --format json: buildSignerURI
+      # .../.github/workflows/release-github.yml@refs/tags/v1.5.0).
+      ORAS_VERSION: "1.5.0"
+      ORAS_SHA256: "a3f9600ede822fa0eacc1160cb27243c1253f62cf2ddada7bebe203c551e6bb6"
+      ORAS_SIGNER: oras-project/oras/.github/workflows/release-github.yml
+      # No new dependency in a job that can write packages before it is seven days old.
+      NOT_BEFORE: "2026-12-23T12:45:00Z"
+      # What gh says when an attestation does not match the ref or the commit (gh 2.103.3,
+      # read 2026-12-21): a probe that fails for another reason fails the run.
+      REF_REFUSED: "Error: expected SourceRepositoryRef to be"
+      DIGEST_REFUSED: "Error: expected SourceRepositoryDigest to be"
+    steps:
+      - name: not before the date of ORAS
+        run: |
+          if [ "$(date -u +%s)" -lt "$(date -u -d "$NOT_BEFORE" +%s)" ]; then
+            echo "::error title=release::no release before $NOT_BEFORE"
+            exit 1
+          fi
+      - name: the tag
+        run: |
+          if ! [[ "$GIT_TAG" =~ $TAG_PATTERN ]]; then
+            echo "::error title=release::the tag is not <aws|scaleway>/<name>/vX.Y.Z"
+            exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/tags/$GIT_TAG" ] || ! [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=release::the run is not for this tag"
+            exit 1
+          fi
+          {
+            echo "MODULE=${GIT_TAG%/v*}"
+            echo "OCI_TAG=${GIT_TAG//\//_}"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: the commit of the tag is on main and has the module
+        run: |
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/tags/$GIT_TAG:refs/tags/$GIT_TAG"
+          if [ "$(git rev-parse --verify "refs/tags/$GIT_TAG^{commit}")" != "$GITHUB_SHA" ]; then
+            echo "::error title=release::the tag does not point at the commit of the run"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error title=release::the commit of the tag is not on main"
+            exit 1
+          fi
+          if [ "$(git cat-file -t "$GITHUB_SHA:$MODULE")" != "tree" ]; then
+            echo "::error title=release::the commit has no directory $MODULE"
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          checksum: ${{ env.INFRA_UV_SHA256 }}
+          python-version: "3.14"
+          enable-cache: false # a cache another run saved never reaches this job
+      - run: uv sync --locked
+      - name: the tools and the provider mirror
+        run: |
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$PATH" TFLINT_PLUGIN_DIR="$RUNNER_TEMP/cache/tflint-plugins"
+          uv run --locked infra --json tools install --bin-dir "$RUNNER_TEMP/bin"
+          uv run --locked modcheck prepare --bin-dir "$RUNNER_TEMP/bin" --cache "$RUNNER_TEMP/cache"
+      - name: the package is the tree of the commit
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          git archive --format=zip --output="$RUNNER_TEMP/release/$PACKAGE" "$GITHUB_SHA"
+          unzip -q "$RUNNER_TEMP/release/$PACKAGE" -d "$RUNNER_TEMP/package-tree"
+          python3 -I .github/scripts/package_check.py "$RUNNER_TEMP/package-tree" "$GITHUB_SHA"
+      - name: modcheck on the package
+        run: >-
+          uv run --locked modcheck check --bin-dir "$RUNNER_TEMP/bin" --cache "$RUNNER_TEMP/cache"
+          --repo "$RUNNER_TEMP/package-tree" "$MODULE"
+      - name: ORAS, checked by its sum and its attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/oras.tar.gz"
+          curl -sSfL -o "$archive" \
+            "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          echo "${ORAS_SHA256}  ${archive}" | sha256sum -c -
+          gh attestation verify "$archive" --repo oras-project/oras \
+            --signer-workflow "$ORAS_SIGNER" --source-ref "refs/tags/v${ORAS_VERSION}" \
+            --deny-self-hosted-runners
+          mkdir "$RUNNER_TEMP/oras"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/oras" oras
+          echo "ORAS=$RUNNER_TEMP/oras/oras" >> "$GITHUB_ENV"
+      # The manifest is built offline first, so its digest is known before anything
+      # reaches the registry; the commit time makes it the same in every run.
+      - name: the package as an OCI layout
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$GITHUB_SHA")"
+          export SOURCE_DATE_EPOCH
+          cd "$RUNNER_TEMP/release"
+          "$ORAS" push --oci-layout "$RUNNER_TEMP/layout:$OCI_TAG" \
+            --artifact-type "$ARTIFACT_TYPE" "$PACKAGE:archive/zip"
+          digest="$("$ORAS" resolve --oci-layout "$RUNNER_TEMP/layout:$OCI_TAG")"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=release::no digest of the layout"
+            exit 1
+          fi
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+      - name: log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | "$ORAS" login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # The same digest passes (a run run again), another fails; only a not found for
+      # this reference is new, any other answer fails before the push.
+      - name: an existing OCI tag keeps its digest
+        run: |
+          code=0
+          "$ORAS" resolve "$OCI_REPOSITORY:$OCI_TAG" > "$RUNNER_TEMP/existing.out" \
+            2> "$RUNNER_TEMP/existing.err" || code=$?
+          python3 -I .github/scripts/release_check.py existing "$OCI_REPOSITORY:$OCI_TAG" \
+            "$DIGEST" "$code" "$RUNNER_TEMP/existing.out" "$RUNNER_TEMP/existing.err"
+      - name: push the package
+        run: '"$ORAS" cp --from-oci-layout "$RUNNER_TEMP/layout:$OCI_TAG" "$OCI_REPOSITORY:$OCI_TAG"'
+      - name: the manifest in the registry is the package
+        run: |
+          "$ORAS" manifest fetch --output "$RUNNER_TEMP/manifest.json" "$OCI_REPOSITORY@$DIGEST"
+          python3 -I .github/scripts/release_check.py manifest "$RUNNER_TEMP/manifest.json" \
+            "$RUNNER_TEMP/release/$PACKAGE" "$DIGEST" "$ARTIFACT_TYPE"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.OCI_REPOSITORY }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+      # The check of the module lock, and two that must fail: another ref, another commit.
+      - name: the attestation passes the check of the module lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh --version
+          help="$(gh attestation verify --help)"
+          for flag in --repo --signer-workflow --source-digest --source-ref --predicate-type \
+            --deny-self-hosted-runners; do
+            if ! grep -qe "$flag" <<< "$help"; then
+              echo "::error title=release::gh attestation verify has no $flag"
+              exit 1
+            fi
+          done
+          verify() {
+            gh attestation verify "oci://$OCI_REPOSITORY@$DIGEST" --repo "$REPOSITORY" \
+              --signer-workflow "$SIGNER_WORKFLOW" --predicate-type https://slsa.dev/provenance/v1 \
+              --deny-self-hosted-runners "$@"
+          }
+          verify --source-digest "$GITHUB_SHA" --source-ref "refs/tags/$GIT_TAG"
+          tree="$(git rev-parse "$GITHUB_SHA^{tree}")"
+          other_ref=0
+          verify --source-digest "$GITHUB_SHA" --source-ref refs/heads/main \
+            > "$RUNNER_TEMP/other-ref.txt" 2>&1 || other_ref=$?
+          other_commit=0
+          verify --source-digest "$tree" --source-ref "refs/tags/$GIT_TAG" \
+            > "$RUNNER_TEMP/other-commit.txt" 2>&1 || other_commit=$?
+          {
+            echo "OTHER_REF=$other_ref"
+            echo "OTHER_COMMIT=$other_commit"
+          } >> "$GITHUB_ENV"
+          if [ "$other_ref" = 0 ] || [ "$other_commit" = 0 ]; then
+            echo "::error title=release::the attestation passes with another ref or commit"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/other-ref.txt" "$RUNNER_TEMP/other-commit.txt"
+          if ! grep -qF "$REF_REFUSED refs/heads/main, got " "$RUNNER_TEMP/other-ref.txt"; then
+            echo "::error title=release::the probe with another ref failed for another reason"
+            exit 1
+          fi
+          if ! grep -qF "$DIGEST_REFUSED $tree, got " "$RUNNER_TEMP/other-commit.txt"; then
+            echo "::error title=release::the probe with another commit failed for another reason"
+            exit 1
+          fi
+      - name: summary
+        run: |
+          {
+            echo "| Release | |"
+            echo "| --- | --- |"
+            echo "| git_tag | \`$GIT_TAG\` |"
+            echo "| oci_tag | \`$OCI_TAG\` |"
+            echo "| commit | \`$GITHUB_SHA\` |"
+            echo "| digest | \`$DIGEST\` |"
+            echo "| another source-ref | rejected, exit code $OTHER_REF |"
+            echo "| another source-digest | rejected, exit code $OTHER_COMMIT |"
+            echo "| gh | $(gh --version | head -n 1) |"
+            echo "| oras | $("$ORAS" version | head -n 1) |"
+            echo "| git | $(git --version) |"
+          } >> "$GITHUB_STEP_SUMMARY"

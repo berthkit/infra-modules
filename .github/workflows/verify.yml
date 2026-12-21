@@ -1,0 +1,161 @@
+# Checks a published module package the way a client sees it, by hand after the package
+# is public: the commit of the tag on main, the digest of its OCI tag from GHCR without
+# credentials, the attestation
+# with the check of the module lock of berthkit (and one that must fail), and tofu init
+# of a configuration with the source oci://...?digest= under an empty home, without any
+# registry credentials. Read only: no environment, no id-token, no write permission.
+# Actions are pinned by commit SHA.
+name: verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The git tag of a module release: <aws|scaleway>/<name>/vX.Y.Z"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify
+  cancel-in-progress: false
+
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GIT_TAG: ${{ inputs.tag }}
+      # The contract with the module lock of berthkit (the same values as release.yml).
+      TAG_PATTERN: '^(aws|scaleway)/[a-z0-9][a-z0-9-]{1,62}/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+      OCI_REPOSITORY: ghcr.io/berthkit/infra-modules
+      REPOSITORY: berthkit/infra-modules
+      SIGNER_WORKFLOW: berthkit/infra-modules/.github/workflows/release.yml
+      # The uv archive setup-uv downloads on this runner and its sha256 from the release's
+      # sha256.sum (uv 0.13.7, the values of ci.yml of berthkit, read 2026-12-21).
+      INFRA_UV_ARCHIVE: uv-x86_64-unknown-linux-gnu.tar.gz
+      INFRA_UV_SHA256: "c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83"
+      # What gh says when an attestation does not match the ref (as in release.yml).
+      REF_REFUSED: "Error: expected SourceRepositoryRef to be"
+    steps:
+      - name: the tag
+        run: |
+          if ! [[ "$GIT_TAG" =~ $TAG_PATTERN ]]; then
+            echo "::error title=verify::the tag is not <aws|scaleway>/<name>/vX.Y.Z"
+            exit 1
+          fi
+          {
+            echo "MODULE=${GIT_TAG%/v*}"
+            echo "OCI_TAG=${GIT_TAG//\//_}"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: the commit of the tag
+        run: |
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/tags/$GIT_TAG:refs/tags/$GIT_TAG"
+          commit="$(git rev-parse --verify "refs/tags/$GIT_TAG^{commit}")"
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "::error title=verify::the commit of the tag is not on main"
+            exit 1
+          fi
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+      - name: the digest of the OCI tag, without credentials
+        run: |
+          digest="$(python3 -I - <<'EOF'
+          import json, os, re, sys, urllib.request
+          repo = os.environ["OCI_REPOSITORY"].removeprefix("ghcr.io/")
+          url = f"https://ghcr.io/token?scope=repository:{repo}:pull"
+          with urllib.request.urlopen(url, timeout=60) as response:
+              token = json.load(response)["token"]  # anonymous: no credentials are sent
+          request = urllib.request.Request(
+              f"https://ghcr.io/v2/{repo}/manifests/{os.environ['OCI_TAG']}",
+              method="HEAD",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.oci.image.manifest.v1+json",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=60) as response:
+              digest = response.headers.get("Docker-Content-Digest", "")
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              sys.exit("no digest for the OCI tag")
+          print(digest)
+          EOF
+          )"
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+      - name: the attestation passes the check of the module lock
+        env:
+          GH_TOKEN: ${{ github.token }} # read only: the attestation API
+        run: |
+          gh --version
+          verify() {
+            gh attestation verify "oci://$OCI_REPOSITORY@$DIGEST" --repo "$REPOSITORY" \
+              --signer-workflow "$SIGNER_WORKFLOW" --predicate-type https://slsa.dev/provenance/v1 \
+              --deny-self-hosted-runners "$@"
+          }
+          verify --source-digest "$COMMIT" --source-ref "refs/tags/$GIT_TAG"
+          other_ref=0
+          verify --source-digest "$COMMIT" --source-ref refs/heads/main \
+            > "$RUNNER_TEMP/other-ref.txt" 2>&1 || other_ref=$?
+          echo "OTHER_REF=$other_ref" >> "$GITHUB_ENV"
+          if [ "$other_ref" = 0 ]; then
+            echo "::error title=verify::the attestation passes with another ref"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/other-ref.txt"
+          if ! grep -qF "$REF_REFUSED refs/heads/main, got " "$RUNNER_TEMP/other-ref.txt"; then
+            echo "::error title=verify::the probe with another ref failed for another reason"
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          checksum: ${{ env.INFRA_UV_SHA256 }}
+          python-version: "3.14"
+          enable-cache: false
+      - run: uv sync --locked
+      - name: the tools of berthkit
+        run: |
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$PATH" TFLINT_PLUGIN_DIR="$RUNNER_TEMP/cache/tflint-plugins"
+          uv run --locked infra --json tools install --bin-dir "$RUNNER_TEMP/bin"
+      - name: tofu init of the package, without credentials
+        run: |
+          client="$RUNNER_TEMP/client"
+          mkdir -p "$client/home" "$client/config" "$client/tmp"
+          : > "$client/home/tofurc"
+          printf 'module "package" {\n  source = "oci://%s//%s?digest=%s"\n}\n' \
+            "$OCI_REPOSITORY" "$MODULE" "$DIGEST" > "$client/config/main.tf"
+          cat "$client/config/main.tf"
+          cd "$client/config"
+          env -i PATH="$PATH" HOME="$client/home" TMPDIR="$client/tmp" \
+            TF_CLI_CONFIG_FILE="$client/home/tofurc" tofu init -backend=false -input=false
+          test -f ".terraform/modules/package/$MODULE/versions.tf"
+      - name: summary
+        run: |
+          {
+            echo "| Verify | |"
+            echo "| --- | --- |"
+            echo "| git_tag | \`$GIT_TAG\` |"
+            echo "| oci_tag | \`$OCI_TAG\` |"
+            echo "| commit | \`$COMMIT\` |"
+            echo "| on main | yes |"
+            echo "| digest | \`$DIGEST\` |"
+            echo "| another source-ref | rejected, exit code $OTHER_REF |"
+            echo "| tofu init without credentials | exit code 0 |"
+            echo "| gh | $(gh --version | head -n 1) |"
+            echo "| tofu | $(tofu version | head -n 1) |"
+          } >> "$GITHUB_STEP_SUMMARY"

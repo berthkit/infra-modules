@@ -21,6 +21,10 @@ OVERRIDE = re.compile(r"(.*_)?override\.tf")
 SUBDIRS = {"tests": re.compile(rf"{_STEM}\.tftest\.hcl"), "policy": re.compile(rf"{_STEM}\.rego")}
 MAX_BYTES = 65536  # the scan of raw text is quadratic in the worst case (conventions, Files)
 CODE = re.compile(r".*\.(tf|tofu|tf\.json|tftest\.hcl|tofutest\.hcl|tftest\.json)")
+# git archive applies .gitattributes (export-ignore, export-subst, eol, filters), so the
+# package of a release could differ from the reviewed tree; the root may only fix LF.
+ATTRIBUTES = ".gitattributes"
+ROOT_ATTRIBUTES = (b"* text=auto eol=lf\n", b"* text=auto eol=lf")
 
 
 class UsageError(Exception):
@@ -63,6 +67,7 @@ def select(repo: Path, keys: Sequence[str]) -> tuple[list[str], list[Finding]]:
             else:
                 found.append(key)
     findings += _stray_code(root)
+    findings += _attributes(root)
     if keys:
         missing = sorted(set(keys) - set(found) - {finding.path for finding in findings})
         if missing:
@@ -89,6 +94,30 @@ def _stray_code(root: Path) -> list[Finding]:
             if CODE.fullmatch(name):
                 path = "/".join((*rel, name))
                 findings.append(Finding("", "MODULE-FILES-002", path, "is outside any module"))
+    return findings
+
+
+def _head(path: Path) -> bytes:
+    with path.open("rb") as handle:
+        return handle.read(64)
+
+
+def _attributes(root: Path) -> list[Finding]:
+    """A .gitattributes under aws/ or scaleway/, or one at the root with other text."""
+    findings = []
+    top = root / ATTRIBUTES
+    if os.path.lexists(top) and (
+        linked(top) or not top.is_file() or _head(top) not in ROOT_ATTRIBUTES
+    ):
+        findings.append(Finding("", "MODULE-FILES-004", ATTRIBUTES, "has other attributes"))
+    for platform in PLATFORMS:
+        if not os.path.lexists(root / platform) or linked(root / platform):
+            continue  # a linked platform directory is MODULE-FILES-001
+        for here, dirs, files in os.walk(root / platform):
+            dirs[:] = [d for d in dirs if not linked(Path(here) / d)]
+            if ATTRIBUTES in files or ATTRIBUTES in dirs:
+                path = (Path(here) / ATTRIBUTES).relative_to(root).as_posix()
+                findings.append(Finding("", "MODULE-FILES-004", path, "is not allowed here"))
     return findings
 
 

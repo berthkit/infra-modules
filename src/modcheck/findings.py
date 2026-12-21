@@ -9,6 +9,8 @@ ADVICE = {
     "MODULE-FILES-002": "Move OpenTofu code into a module directory <platform>/<name>.",
     "MODULE-FILES-003": "Split the file; a file of a module is 64 KiB at most (docs/conventions.md,"
     " Files).",
+    "MODULE-FILES-004": "Remove the file; at the root only * text=auto eol=lf is allowed "
+    "(docs/conventions.md, Files).",
     "MODULE-BLOCK-001": "Use only the blocks of the allow list (docs/conventions.md, Blocks).",
     "MODULE-TEST-001": "Add tests/<name>.tftest.hcl with at least one run block.",
     "MODULE-TEST-002": "Use only the blocks of the allow list; every run says command = plan.",

@@ -20,6 +20,10 @@ module and checks its files and blocks, and only then starts the first OpenTofu 
 - A file of a module is 64 KiB (65536 bytes) at most (`MODULE-FILES-003`): the scan of
   Functions can take time quadratic in the size of a file of comments (2026-12-18, Windows
   11: 4 s at 64 KiB, 14 s at 128 KiB, 57 s at 256 KiB; the largest file then was 1.4 KB).
+- `.gitattributes` only at the root, with exactly `* text=auto eol=lf` (`MODULE-FILES-004`):
+  `git archive` applies attributes (`export-ignore`, `export-subst`, line endings), so a
+  release package could differ from the reviewed tree. The release also compares the
+  unpacked package with its commit, file by file.
 - OpenTofu code outside a module directory is a finding (`MODULE-FILES-002`), except in
   `tests/fixtures/`, which holds the fixtures of modcheck and is not checked by default.
 - Usual files: `versions.tf`, `main.tf`, `variables.tf`, `outputs.tf`, `tests/plan.tftest.hcl`.
@@ -41,8 +45,9 @@ module and checks its files and blocks, and only then starts the first OpenTofu 
 ## Versions
 
 - `required_version = ">= 1.13.0"`; `hashicorp/aws` as `">= 6.74.0, < 7.0.0"`.
-- `providers.lock.hcl` at the root pins each provider to one version with the registry
-  hashes of `windows_amd64`, `linux_amd64` and `darwin_arm64`. Each module gets the lock
+- `providers.lock.hcl` at the root pins each provider to one version with the signed hashes
+  of `linux_amd64`, `linux_arm64`, `windows_amd64` and `darwin_arm64` (`tofu providers lock`
+  with `OPENTOFU_ENFORCE_GPG_VALIDATION=true`; the steps are in its comment). Each module gets the lock
   trimmed to its own providers and runs `tofu init -lockfile=readonly`. The Scaleway
   provider is not in the lock yet, so a module that needs it fails `init`.
 - Tool versions come from the tool lock of berthkit at the commit pinned in

@@ -7,11 +7,14 @@ OpenTofu modules for berthkit, and `modcheck`, the offline checks every module p
 - `docs/conventions.md` — the rules every module follows.
 - `evals/` — eval scenarios of the modules, as data; they move to berthkit with its harness.
 - `src/modcheck/`, `tests/` — the checks and their tests.
+- `.github/workflows/` — CI (`ci.yml`), the release of a module (`release.yml`) and the check
+  of a published package (`verify.yml`); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Status
 
-infra-modules is in development. There is no release yet, and no module is published as a
-package: use it from a clone of this repository. The modules, `docs/conventions.md` and the
+infra-modules is in development. There is no release yet. A release will be an OpenTofu module
+package in GHCR with an attestation, taken by digest ([CONTRIBUTING.md](CONTRIBUTING.md#releases));
+until then, use a clone of this repository. The modules, `docs/conventions.md` and the
 codes of `modcheck` can change in incompatible ways.
 
 External pull requests are not accepted yet.
@@ -64,6 +67,7 @@ a line (a file name, the output of a tool) is written as `\uXXXX`.
 | `MODULE-FILES-001` | a file or directory outside the module layout, a link |
 | `MODULE-FILES-002` | OpenTofu code outside a module, a wrong module name |
 | `MODULE-FILES-003` | a file of a module larger than 64 KiB |
+| `MODULE-FILES-004` | a `.gitattributes` under `aws/` or `scaleway/`, or one at the root with other text than `* text=auto eol=lf` |
 | `MODULE-BLOCK-001` | a block outside the allow list, `provisioner`, `connection`, a parse error |
 | `MODULE-STATE-001` / `-002` | a resource with data without `prevent_destroy = true` (the literal); a `removed` block for one |
 | `MODULE-TEST-001` … `-004` | no test, a disallowed block or command, an unmocked provider, a run that did not pass |
@@ -76,8 +80,10 @@ a line (a file name, the output of a tool) is written as `\uXXXX`.
 
 ```sh
 uv run ruff check && uv run ruff format --check && uv run mypy
+uv run zizmor --offline .github/workflows                  # the workflows; CI also runs gitleaks
 uv run pytest -q                                           # unit tests, no tools
 uv run pytest -q --bin-dir=<bin> --cache=<cache>           # also the tool tests
+uv run pytest -q -m tools --require-tools --bin-dir=<bin> --cache=<cache>  # as CI: a skip fails
 ```
 
 Write both options with `=` and absolute paths: with a space, pytest takes the value for a

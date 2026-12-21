@@ -15,10 +15,40 @@ TEST_FILE = {"run": {"plan": [{"command": "${plan}"}]}}
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--bin-dir", type=Path, help="tools from infra tools install")
     parser.addoption("--cache", type=Path, help="the cache of modcheck prepare")
+    parser.addoption(
+        "--require-tools", action="store_true", help="a skipped tools test fails the run (CI)"
+    )
+
+
+SKIPPED_TOOLS: list[str] = []  # the tools tests that skipped in this process
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    if report.skipped and "tools" in report.keywords:
+        SKIPPED_TOOLS.append(report.nodeid)
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    if session.config.getoption("--require-tools") and SKIPPED_TOOLS:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(
+    terminalreporter: pytest.TerminalReporter, config: pytest.Config
+) -> None:
+    if config.getoption("--require-tools") and SKIPPED_TOOLS:
+        count = len(SKIPPED_TOOLS)
+        terminalreporter.write_line(
+            f"ERROR --require-tools: {count} tools test{'s' * (count != 1)} skipped: "
+            + ", ".join(SKIPPED_TOOLS),
+            red=True,
+        )
 
 
 @pytest.fixture
 def tool_dirs(request: pytest.FixtureRequest) -> tuple[Path, Path]:
+    if request.node.get_closest_marker("tools") is None:
+        pytest.fail(f"{request.node.nodeid} uses tool_dirs without @pytest.mark.tools")
     bin_dir, cache = (request.config.getoption(name) for name in ("--bin-dir", "--cache"))
     if bin_dir is None or cache is None:
         pytest.skip("needs --bin-dir and --cache (see README.md)")
