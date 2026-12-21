@@ -80,5 +80,6 @@ files = ["src", "tests", ".github/scripts"]
 testpaths = ["tests"]
 strict = true
 filterwarnings = ["error"]
-addopts = ["-ra"]
+# pytester runs the proof of --require-tools in a fresh process.
+addopts = ["-ra", "-p", "pytester"]
 markers = ["tools: runs the pinned tools; needs --bin-dir and --cache"]
