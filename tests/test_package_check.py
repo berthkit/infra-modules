@@ -188,3 +188,17 @@ def test_a_missing_directory_or_wrong_arguments_are_an_error(
     assert check(repo, tmp_path / "none", sha, capsys)[0] == 1
     assert package_check.main([sha], repo) == 1
     assert "ERROR package_check: usage" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["a\\b.tf", "a b.tf"])
+def test_a_name_outside_the_portable_characters_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    repo = repository(tmp_path)
+    git(repo, "config", "core.protectNTFS", "false")  # git on Windows refuses \ otherwise
+    blob = git(repo, "hash-object", "-w", "--stdin", stdin=b"locals {}\n")
+    git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},aws/m1/{name}")
+    sha = commit(repo)
+    code, out = check(repo, unpacked(repo, sha), sha, capsys)
+    assert code == 2
+    assert f"DIFF name aws/m1/{name}\n" in out

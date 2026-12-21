@@ -53,6 +53,72 @@ RELEASE_STEPS = [
     "the attestation passes the check of the module lock",
     "summary",
 ]
+# A line of run: that would let a failed check pass.
+QUIET = re.compile(r"\|\|\s*(true\b|:)|&&\s*false\b|set \+[a-z]*[eo]|\bexit 0\b|sys\.exit\(0\)")
+CAUGHT = re.compile(r"\|\| \w+=\$\?$")
+JOINED = re.compile(r"if !? ?\[.+\] \|\| !? ?\[.+\]; then")
+# Each check, line by line, as it stands in run: (an edit of a check changes its line).
+CHECKS = {
+    ("ci.yml", "lint", "gitleaks"): ['echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum -c -'],
+    ("release.yml", "publish", "not before the date of ORAS"): [
+        'if [ "$(date -u +%s)" -lt "$(date -u -d "$NOT_BEFORE" +%s)" ]; then'
+    ],
+    ("release.yml", "publish", "the tag"): [
+        'if ! [[ "$GIT_TAG" =~ $TAG_PATTERN ]]; then',
+        'if [ "$GITHUB_REF" != "refs/tags/$GIT_TAG" ]'
+        ' || ! [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then',
+    ],
+    ("release.yml", "publish", "the commit of the tag is on main and has the module"): [
+        'if [ "$(git rev-parse --verify "refs/tags/$GIT_TAG^{commit}")" != "$GITHUB_SHA" ]; then',
+        'if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then',
+        'if [ "$(git cat-file -t "$GITHUB_SHA:$MODULE")" != "tree" ]; then',
+    ],
+    ("release.yml", "publish", "the package is the tree of the commit"): [
+        'python3 -I .github/scripts/package_check.py "$RUNNER_TEMP/package-tree" "$GITHUB_SHA"'
+    ],
+    ("release.yml", "publish", "modcheck on the package"): [
+        'uv run --locked modcheck check --bin-dir "$RUNNER_TEMP/bin" --cache "$RUNNER_TEMP/cache"'
+        ' --repo "$RUNNER_TEMP/package-tree" "$MODULE"'
+    ],
+    ("release.yml", "publish", "ORAS, checked by its sum and its attestation"): [
+        'echo "${ORAS_SHA256}  ${archive}" | sha256sum -c -',
+        'gh attestation verify "$archive" --repo oras-project/oras \\',
+        '--signer-workflow "$ORAS_SIGNER" --source-ref "refs/tags/v${ORAS_VERSION}" \\',
+        "--deny-self-hosted-runners",
+    ],
+    ("release.yml", "publish", "the package as an OCI layout"): [
+        'SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$GITHUB_SHA")"',
+        "export SOURCE_DATE_EPOCH",
+        'if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then',
+    ],
+    ("release.yml", "publish", "an existing OCI tag keeps its digest"): [
+        '"$ORAS" resolve "$OCI_REPOSITORY:$OCI_TAG" > "$RUNNER_TEMP/existing.out" \\',
+        '2> "$RUNNER_TEMP/existing.err" || code=$?',
+        'python3 -I .github/scripts/release_check.py existing "$OCI_REPOSITORY:$OCI_TAG" \\',
+        '"$DIGEST" "$code" "$RUNNER_TEMP/existing.out" "$RUNNER_TEMP/existing.err"',
+    ],
+    ("release.yml", "publish", "the manifest in the registry is the package"): [
+        'python3 -I .github/scripts/release_check.py manifest "$RUNNER_TEMP/manifest.json" \\',
+        '"$RUNNER_TEMP/release/$PACKAGE" "$DIGEST" "$ARTIFACT_TYPE"',
+    ],
+    ("release.yml", "publish", "the attestation passes the check of the module lock"): [
+        'verify --source-digest "$GITHUB_SHA" --source-ref "refs/tags/$GIT_TAG"',
+        'if [ "$other_ref" = 0 ] || [ "$other_commit" = 0 ]; then',
+        'if ! grep -qF "$REF_REFUSED refs/heads/main, got " "$RUNNER_TEMP/other-ref.txt"; then',
+        'if ! grep -qF "$DIGEST_REFUSED $tree, got " "$RUNNER_TEMP/other-commit.txt"; then',
+    ],
+    ("verify.yml", "verify", "the commit of the tag"): [
+        'if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then'
+    ],
+    ("verify.yml", "verify", "the attestation passes the check of the module lock"): [
+        'verify --source-digest "$COMMIT" --source-ref "refs/tags/$GIT_TAG"',
+        'if [ "$other_ref" = 0 ]; then',
+        'if ! grep -qF "$REF_REFUSED refs/heads/main, got " "$RUNNER_TEMP/other-ref.txt"; then',
+    ],
+    ("verify.yml", "verify", "tofu init of the package, without credentials"): [
+        'test -f ".terraform/modules/package/$MODULE/versions.tf"'
+    ],
+}
 
 
 def load(name: str) -> dict[str, Any]:
@@ -126,10 +192,51 @@ def test_no_run_block_interpolates_an_expression() -> None:
 
 def test_no_job_or_step_fails_quietly_and_every_job_has_a_timeout() -> None:
     for path in WORKFLOWS.glob("*.yml"):
+        assert load(path.name)["defaults"] == {"run": {"shell": "bash"}}  # bash -eo pipefail
         for job, body in load(path.name)["jobs"].items():
             assert isinstance(body.get("timeout-minutes"), int), (path.name, job)
             assert "continue-on-error" not in body
             assert all("continue-on-error" not in step for step in body["steps"])
+
+
+def test_no_run_block_ignores_an_exit_code() -> None:
+    # || only keeps an exit code (|| code=$?) or joins two tests of an if; an error ends
+    # the step (exit 1 after each ::error line).
+    for name, job, step in all_steps():
+        assert "shell" not in step, (name, job, label(step))
+        lines = [line.strip() for line in step.get("run", "").splitlines()]
+        for number, line in enumerate(lines):
+            where = (name, label(step), line)
+            assert not QUIET.search(line), where
+            assert "||" not in line or CAUGHT.search(line) or JOINED.fullmatch(line), where
+            if line.startswith('echo "::error'):
+                assert lines[number + 1] == "exit 1", where
+
+
+@pytest.mark.parametrize(("name", "job", "step"), sorted(CHECKS))
+def test_each_check_is_a_whole_line(name: str, job: str, step: str) -> None:
+    run = by_name(name, job)[step]["run"]
+    lines = {line.strip() for line in run.splitlines()}
+    assert set(CHECKS[name, job, step]) <= lines, set(CHECKS[name, job, step]) - lines
+
+
+def test_every_setup_uv_checks_the_sum_of_uv() -> None:
+    found = [(n, j, s) for n, j, s in all_steps() if s.get("uses", "").startswith("astral-sh/")]
+    assert len(found) == 4  # lint, test, publish, verify
+    for name, job, step in found:
+        assert step["with"]["version"] == "0.13.7", (name, job)
+        assert step["with"]["checksum"] == "${{ env.INFRA_UV_SHA256 }}", (name, job)
+        body = load(name)["jobs"][job]
+        rows = body.get("strategy", {}).get("matrix", {}).get("include", [])
+        sums = [row["uv_sha256"] for row in rows] or [body["env"]["INFRA_UV_SHA256"]]
+        assert all(re.fullmatch("[0-9a-f]{64}", value) for value in sums), (name, job)
+
+
+def test_the_token_never_reaches_a_command_line() -> None:
+    login = 'printf \'%s\' "$GH_TOKEN" | "$ORAS" login ghcr.io --username "$GITHUB_ACTOR"'
+    login += " --password-stdin"
+    found = [line.strip() for _, _, s in all_steps() for line in s.get("run", "").splitlines()]
+    assert [line for line in found if "TOKEN" in line] == [login]
 
 
 def test_only_publish_can_write() -> None:
@@ -287,10 +394,8 @@ def test_the_checked_zip_is_the_pushed_zip() -> None:
     assert '--repo "$RUNNER_TEMP/package-tree" "$MODULE"' in named["modcheck on the package"]["run"]
     layout = named["the package as an OCI layout"]["run"]
     assert 'cd "$RUNNER_TEMP/release"' in layout and '"$PACKAGE:archive/zip"' in layout
-    assert (
-        f'"$RUNNER_TEMP/manifest.json" {zip_path}'
-        in (named["the manifest in the registry is the package"]["run"])
-    )
+    manifest = named["the manifest in the registry is the package"]["run"]
+    assert f'"$RUNNER_TEMP/manifest.json" \\\n  {zip_path}' in manifest
     # Between the check and the push nothing else touches the zip or its directory.
     between = RELEASE_STEPS[RELEASE_STEPS.index("modcheck on the package") : -4]
     for name in between:
@@ -300,9 +405,10 @@ def test_the_checked_zip_is_the_pushed_zip() -> None:
     assert "module.zip" not in "".join(str(step) for step in named.values())
 
 
-def test_an_existing_oci_tag_with_another_digest_fails() -> None:
+def test_an_existing_oci_tag_is_read_before_the_push() -> None:
+    # The decision is release_check.py existing (test_release_check.py).
     run = by_name("release.yml", "publish")["an existing OCI tag keeps its digest"]["run"]
-    assert 'if [ "$existing" != "$DIGEST" ]; then' in run and "exit 1" in run
+    assert run.startswith("code=0\n") and run.count("\n") == 5
     push = by_name("release.yml", "publish")["push the package"]["run"]
     assert push == '"$ORAS" cp --from-oci-layout "$RUNNER_TEMP/layout:$OCI_TAG" ' + (
         '"$OCI_REPOSITORY:$OCI_TAG"'
@@ -322,7 +428,13 @@ def test_the_attestation_is_checked_with_the_contract_and_two_failing_probes() -
     assert " ".join(run.replace("\\\n", " ").split()).count(VERIFY) == 1
     assert 'verify --source-digest "$GITHUB_SHA" --source-ref "refs/tags/$GIT_TAG"\n' in run
     assert "--source-ref refs/heads/main" in run and '"$GITHUB_SHA^{tree}"' in run
-    assert 'if [ "$other_ref" = 0 ] || [ "$other_commit" = 0 ]; then' in run
+    env = load("release.yml")["jobs"]["publish"]["env"]
+    assert env["REF_REFUSED"] == "Error: expected SourceRepositoryRef to be"
+    assert env["DIGEST_REFUSED"] == "Error: expected SourceRepositoryDigest to be"
+    assert load("release.yml")["concurrency"] == {
+        "group": "release-${{ github.ref }}",
+        "cancel-in-progress": False,
+    }
     assert "for flag in --repo --signer-workflow --source-digest --source-ref" in run
 
 
@@ -333,7 +445,7 @@ def test_the_summary_holds_only_names_digests_and_versions(name: str) -> None:
     rows = re.findall(r'^    echo "\| ([^|]+) \|', run, re.MULTILINE)
     allowed = {"Release", "Verify", "---", "git_tag", "oci_tag", "commit", "digest", "gh"}
     allowed |= {"another source-ref", "another source-digest", "oras", "git", "tofu"}
-    assert set(rows) <= allowed | {"tofu init without credentials"}
+    assert set(rows) <= allowed | {"tofu init without credentials", "on main"}
     assert "cat " not in run and "TOKEN" not in run and "config" not in run
 
 
@@ -343,6 +455,8 @@ def test_verify_reads_only_and_inits_without_credentials() -> None:
     job = verify["jobs"]["verify"]
     assert job["env"]["GIT_TAG"] == "${{ inputs.tag }}"
     named = by_name("verify.yml", "verify")
+    assert named["actions/checkout"]["with"]["fetch-depth"] == 0  # the history of main
+    assert job["env"]["REF_REFUSED"] == "Error: expected SourceRepositoryRef to be"
     run = named["the attestation passes the check of the module lock"]["run"]
     assert " ".join(run.replace("\\\n", " ").split()).count(VERIFY) == 1
     assert 'if [ "$other_ref" = 0 ]; then' in run

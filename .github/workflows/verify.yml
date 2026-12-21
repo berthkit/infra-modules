@@ -1,5 +1,6 @@
 # Checks a published module package the way a client sees it, by hand after the package
-# is public: the digest of its OCI tag from GHCR without credentials, the attestation
+# is public: the commit of the tag on main, the digest of its OCI tag from GHCR without
+# credentials, the attestation
 # with the check of the module lock of berthkit (and one that must fail), and tofu init
 # of a configuration with the source oci://...?digest= under an empty home, without any
 # registry credentials. Read only: no environment, no id-token, no write permission.
@@ -44,6 +45,8 @@ jobs:
       # sha256.sum (uv 0.13.7, the values of ci.yml of berthkit, read 2026-12-21).
       INFRA_UV_ARCHIVE: uv-x86_64-unknown-linux-gnu.tar.gz
       INFRA_UV_SHA256: "c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83"
+      # What gh says when an attestation does not match the ref (as in release.yml).
+      REF_REFUSED: "Error: expected SourceRepositoryRef to be"
     steps:
       - name: the tag
         run: |
@@ -58,10 +61,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: the commit of the tag
         run: |
-          git fetch --no-tags origin "+refs/tags/$GIT_TAG:refs/tags/$GIT_TAG"
-          echo "COMMIT=$(git rev-parse --verify "refs/tags/$GIT_TAG^{commit}")" >> "$GITHUB_ENV"
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/tags/$GIT_TAG:refs/tags/$GIT_TAG"
+          commit="$(git rev-parse --verify "refs/tags/$GIT_TAG^{commit}")"
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "::error title=verify::the commit of the tag is not on main"
+            exit 1
+          fi
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
       - name: the digest of the OCI tag, without credentials
         run: |
           digest="$(python3 -I - <<'EOF'
@@ -98,11 +108,16 @@ jobs:
           }
           verify --source-digest "$COMMIT" --source-ref "refs/tags/$GIT_TAG"
           other_ref=0
-          verify --source-digest "$COMMIT" --source-ref refs/heads/main > /dev/null 2>&1 \
-            || other_ref=$?
+          verify --source-digest "$COMMIT" --source-ref refs/heads/main \
+            > "$RUNNER_TEMP/other-ref.txt" 2>&1 || other_ref=$?
           echo "OTHER_REF=$other_ref" >> "$GITHUB_ENV"
           if [ "$other_ref" = 0 ]; then
             echo "::error title=verify::the attestation passes with another ref"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/other-ref.txt"
+          if ! grep -qF "$REF_REFUSED refs/heads/main, got " "$RUNNER_TEMP/other-ref.txt"; then
+            echo "::error title=verify::the probe with another ref failed for another reason"
             exit 1
           fi
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -137,6 +152,7 @@ jobs:
             echo "| git_tag | \`$GIT_TAG\` |"
             echo "| oci_tag | \`$OCI_TAG\` |"
             echo "| commit | \`$COMMIT\` |"
+            echo "| on main | yes |"
             echo "| digest | \`$DIGEST\` |"
             echo "| another source-ref | rejected, exit code $OTHER_REF |"
             echo "| tofu init without credentials | exit code 0 |"

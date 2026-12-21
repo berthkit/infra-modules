@@ -70,6 +70,10 @@ jobs:
       ORAS_SIGNER: oras-project/oras/.github/workflows/release-github.yml
       # No new dependency in a job that can write packages before it is seven days old.
       NOT_BEFORE: "2026-12-23T12:45:00Z"
+      # What gh says when an attestation does not match the ref or the commit (gh 2.103.3,
+      # read 2026-12-21): a probe that fails for another reason fails the run.
+      REF_REFUSED: "Error: expected SourceRepositoryRef to be"
+      DIGEST_REFUSED: "Error: expected SourceRepositoryDigest to be"
     steps:
       - name: not before the date of ORAS
         run: |
@@ -167,48 +171,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: printf '%s' "$GH_TOKEN" | "$ORAS" login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # The same digest passes (a run run again), another fails; only a not found for
+      # this reference is new, any other answer fails before the push.
       - name: an existing OCI tag keeps its digest
         run: |
-          if "$ORAS" manifest fetch --descriptor --output "$RUNNER_TEMP/existing.json" \
-            "$OCI_REPOSITORY:$OCI_TAG" 2> "$RUNNER_TEMP/existing.err"; then
-            existing="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["digest"])' "$RUNNER_TEMP/existing.json")"
-            if [ "$existing" != "$DIGEST" ]; then
-              echo "::error title=release::$OCI_TAG exists with $existing, not $DIGEST"
-              exit 1
-            fi
-            echo "$OCI_TAG exists with the same digest"
-          elif grep -qiE "not found|manifest unknown|name unknown" "$RUNNER_TEMP/existing.err"; then
-            echo "$OCI_TAG is new"
-          else
-            cat "$RUNNER_TEMP/existing.err"
-            exit 1
-          fi
+          code=0
+          "$ORAS" resolve "$OCI_REPOSITORY:$OCI_TAG" > "$RUNNER_TEMP/existing.out" \
+            2> "$RUNNER_TEMP/existing.err" || code=$?
+          python3 -I .github/scripts/release_check.py existing "$OCI_REPOSITORY:$OCI_TAG" \
+            "$DIGEST" "$code" "$RUNNER_TEMP/existing.out" "$RUNNER_TEMP/existing.err"
       - name: push the package
         run: '"$ORAS" cp --from-oci-layout "$RUNNER_TEMP/layout:$OCI_TAG" "$OCI_REPOSITORY:$OCI_TAG"'
       - name: the manifest in the registry is the package
         run: |
           "$ORAS" manifest fetch --output "$RUNNER_TEMP/manifest.json" "$OCI_REPOSITORY@$DIGEST"
-          python3 -I - "$RUNNER_TEMP/manifest.json" "$RUNNER_TEMP/release/$PACKAGE" <<'EOF'
-          import hashlib, json, os, pathlib, sys
-          raw = pathlib.Path(sys.argv[1]).read_bytes()
-          package = pathlib.Path(sys.argv[2]).read_bytes()
-          manifest = json.loads(raw)
-          layers = manifest.get("layers")
-          problems = []
-          if "sha256:" + hashlib.sha256(raw).hexdigest() != os.environ["DIGEST"]:
-              problems.append("the manifest does not have the digest of the layout")
-          if manifest.get("artifactType") != os.environ["ARTIFACT_TYPE"]:
-              problems.append("artifactType")
-          if not isinstance(layers, list) or len(layers) != 1:
-              problems.append("not exactly one layer")
-          elif layers[0].get("mediaType") != "archive/zip" or layers[0].get("digest") != (
-              "sha256:" + hashlib.sha256(package).hexdigest()
-          ) or layers[0].get("size") != len(package):
-              problems.append("the layer is not the zip that was checked")
-          for problem in problems:
-              print(f"::error title=release::{problem}")
-          sys.exit(1 if problems else 0)
-          EOF
+          python3 -I .github/scripts/release_check.py manifest "$RUNNER_TEMP/manifest.json" \
+            "$RUNNER_TEMP/release/$PACKAGE" "$DIGEST" "$ARTIFACT_TYPE"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.OCI_REPOSITORY }}
@@ -234,18 +212,28 @@ jobs:
               --deny-self-hosted-runners "$@"
           }
           verify --source-digest "$GITHUB_SHA" --source-ref "refs/tags/$GIT_TAG"
+          tree="$(git rev-parse "$GITHUB_SHA^{tree}")"
           other_ref=0
-          verify --source-digest "$GITHUB_SHA" --source-ref refs/heads/main > /dev/null 2>&1 \
-            || other_ref=$?
+          verify --source-digest "$GITHUB_SHA" --source-ref refs/heads/main \
+            > "$RUNNER_TEMP/other-ref.txt" 2>&1 || other_ref=$?
           other_commit=0
-          verify --source-digest "$(git rev-parse "$GITHUB_SHA^{tree}")" \
-            --source-ref "refs/tags/$GIT_TAG" > /dev/null 2>&1 || other_commit=$?
+          verify --source-digest "$tree" --source-ref "refs/tags/$GIT_TAG" \
+            > "$RUNNER_TEMP/other-commit.txt" 2>&1 || other_commit=$?
           {
             echo "OTHER_REF=$other_ref"
             echo "OTHER_COMMIT=$other_commit"
           } >> "$GITHUB_ENV"
           if [ "$other_ref" = 0 ] || [ "$other_commit" = 0 ]; then
             echo "::error title=release::the attestation passes with another ref or commit"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/other-ref.txt" "$RUNNER_TEMP/other-commit.txt"
+          if ! grep -qF "$REF_REFUSED refs/heads/main, got " "$RUNNER_TEMP/other-ref.txt"; then
+            echo "::error title=release::the probe with another ref failed for another reason"
+            exit 1
+          fi
+          if ! grep -qF "$DIGEST_REFUSED $tree, got " "$RUNNER_TEMP/other-commit.txt"; then
+            echo "::error title=release::the probe with another commit failed for another reason"
             exit 1
           fi
       - name: summary

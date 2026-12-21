@@ -5,7 +5,8 @@ of git archive into <directory>; an attribute such as export-ignore or export-su
 filter or a link would make the package differ from the commit that was reviewed. Every
 entry of git ls-tree -r must be a file of mode 100644 or 100755 whose bytes in the
 directory hash to its blob (git hash-object --no-filters), and the directory must hold
-nothing else. Links in the directory are never followed: a link is a difference.
+nothing else. Links in the directory are never followed: a link is a difference. A name
+outside [A-Za-z0-9._/-] is a difference too: a backslash is a separator on Windows.
 
 Exit codes: 0 equal, 2 differences (one DIFF line each), 1 an error. Names are written
 as printable ASCII. Standard library only: it runs on the system python3 of the runner.
@@ -22,6 +23,7 @@ from pathlib import Path
 MODES = frozenset({"100644", "100755"})
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _UNSAFE = re.compile("[^\\x20-\\x7e]")
+_PORTABLE = re.compile(r"[A-Za-z0-9._/-]+")
 _TIMEOUT = 300.0
 
 
@@ -94,6 +96,7 @@ def differences(repo: Path, directory: Path, commit: str) -> tuple[int, list[str
     expected = {path: obj for path, (mode, obj) in entries.items() if path not in bad}
     files, other = listing(directory)
     found = list(bad.items())
+    found += [(path, "name") for path in entries if not _PORTABLE.fullmatch(path)]
     found += [(path, "not a regular file") for path in other if path not in bad]
     found += [(path, "missing") for path in set(expected) - set(files)]
     found += [(path, "extra") for path in files if path not in expected and path not in bad]
