@@ -2,6 +2,7 @@
 place that can write a package, and verify.yml, which only reads (CONTRIBUTING.md)."""
 
 import ast
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,28 @@ RELEASE_STEPS = [
     "the attestation passes the check of the module lock",
     "summary",
 ]
+VERIFY_STEPS = [
+    "the tag",
+    "actions/checkout",
+    "the commit of the tag",
+    "the digest of the OCI tag, without credentials",
+    "the attestation passes the check of the module lock",
+    "astral-sh/setup-uv",
+    "uv sync --locked",
+    "the tools of berthkit",
+    "tofu init of the package, without credentials",
+    "summary",
+]
+# The keys of a step; if: would turn a check off, env: would change a value of the job.
+STEP_KEYS = {"name", "run", "uses", "with", "env"}
+STEP_IF = {("ci.yml", "test", "core.autocrlf=true (.gitattributes keeps the checkout LF)")}
+STEP_ENV = {"GH_TOKEN", "NEEDS", "GITLEAKS_VERSION", "GITLEAKS_SHA256"}
+# sha256 of the run: blocks of publish and verify, joined by NUL (Z1.4.1b, review S11): an
+# edit of any line of them changes this value in the same diff, for a person to read.
+RUN_SHA256 = {
+    ("release.yml", "publish"): "d8ee8d077123d63af8603798a06684bb033f257a98a6ce5829bceda3b07e8b51",
+    ("verify.yml", "verify"): "e932f5fc09479be35336c62bbd87d25d486f2c363714d5122569ffaaa1a1c698",
+}
 # A line of run: that would let a failed check pass.
 QUIET = re.compile(r"\|\|\s*(true\b|:)|&&\s*false\b|set \+[a-z]*[eo]|\bexit 0\b|sys\.exit\(0\)")
 CAUGHT = re.compile(r"\|\| \w+=\$\?$")
@@ -108,7 +131,8 @@ CHECKS = {
         'if ! grep -qF "$DIGEST_REFUSED $tree, got " "$RUNNER_TEMP/other-commit.txt"; then',
     ],
     ("verify.yml", "verify", "the commit of the tag"): [
-        'if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then'
+        'git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \\',
+        'if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then',
     ],
     ("verify.yml", "verify", "the attestation passes the check of the module lock"): [
         'verify --source-digest "$COMMIT" --source-ref "refs/tags/$GIT_TAG"',
@@ -353,8 +377,27 @@ def test_the_tag_pattern(tag: str, ok: bool) -> None:
     assert bool(re.fullmatch(TAG.strip("^$"), tag)) is ok
 
 
-def test_release_runs_its_steps_in_this_order() -> None:
+def test_release_and_verify_run_their_steps_in_this_order() -> None:
     assert [label(step) for step in steps("release.yml", "publish")] == RELEASE_STEPS
+    assert [label(step) for step in steps("verify.yml", "verify")] == VERIFY_STEPS
+
+
+def test_no_step_has_a_condition_or_overrides_the_env_of_its_job() -> None:
+    for name, job, step in all_steps():
+        where = (name, job, label(step))
+        allowed = STEP_KEYS | ({"if"} if where in STEP_IF else set())
+        assert set(step) <= allowed, where
+        assert set(step.get("env", {})) <= STEP_ENV, where
+        token = step.get("env", {}).get("GH_TOKEN")
+        assert token in (None, "${{ github.token }}"), where
+    for where in STEP_IF:
+        assert by_name(*where[:2])[where[2]]["if"] == "runner.os == 'Windows'"
+
+
+@pytest.mark.parametrize(("name", "job"), sorted(RUN_SHA256))
+def test_the_run_blocks_of_publish_and_verify_are_the_reviewed_ones(name: str, job: str) -> None:
+    runs = "\0".join(step.get("run", "") for step in steps(name, job))
+    assert hashlib.sha256(runs.encode()).hexdigest() == RUN_SHA256[name, job]
 
 
 def test_no_release_before_the_date_and_oras_is_checked_before_it_is_unpacked() -> None:

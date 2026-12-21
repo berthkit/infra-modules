@@ -49,6 +49,8 @@ release_check = _load()
         ("1", "", "Error: failed to resolve digest: Head ...: no such host\n", None),
         ("1", "", NEW.replace(REF, REF + "x"), None),  # not found, but another reference
         ("1", "", f"{NEW}{NEW}", None),
+        ("0", f"{DIGEST}\n{OTHER}\n", "", None),  # the digest and a second line
+        ("0", f"{OTHER}\n", NEW, None),  # exit code 0: a not found on stderr says nothing
     ],
 )
 def test_an_existing_oci_tag(
@@ -117,11 +119,18 @@ def test_a_manifest_without_the_digest_of_the_layout_fails(
 
 @pytest.mark.parametrize(
     "args",
-    [[], ["existing", REF, DIGEST, "0", "out"], ["existing", REF, "sha256:a", "0", "o", "e"]],
+    [
+        [],
+        ["existing", REF, DIGEST, "0", "out"],
+        ["existing", REF, "sha256:a", "0", "o", "e"],
+        ["existing", REF, "", "0", "OUT", "ERR"],  # the files exist; the digest is empty
+    ],
 )
 def test_wrong_arguments_or_a_missing_file_fail(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], args: list[str]
 ) -> None:
-    assert release_check.main(args) == 1
+    write(tmp_path, {"OUT": "", "ERR": ""})
+    paths = {"OUT": str(tmp_path / "OUT"), "ERR": str(tmp_path / "ERR")}
+    assert release_check.main([paths.get(arg, arg) for arg in args]) == 1
     assert release_check.main(["manifest", str(tmp_path / "none"), "z", DIGEST, TYPE]) == 1
     assert capsys.readouterr().out.count("::error title=release::") == 2
