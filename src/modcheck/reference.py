@@ -4,7 +4,9 @@ ADR-041, change 2026-12-21: no data of the reference in the repository. prepare 
 file per service prefix and the global condition keys from one fixed host, checks
 x-amz-meta-sha256 against the bytes, writes the file, then its .meta.json; check reads
 exactly these files against that sha256. Files and headers are untrusted data: their names
-never make a path, and a header is kept only as printable ASCII.
+never make a path, and a header is kept only in its exact form, so no field of a SOURCE line
+can be forged. The folder and a temporary file are never a link: prepare would write or
+remove files outside the cache.
 """
 
 import hashlib
@@ -31,9 +33,15 @@ GLOBAL = "global-condition-keys"
 VERSION = "v1.5"  # the Version of every service file (read 2026-12-21)
 MAX_BYTES = 8 * 1024 * 1024  # s3.json had 186 153 B on 2026-12-21
 MAX_SECONDS = 60.0  # for each file in total, not for each read of the socket
-META = ("etag", "fetched", "last_modified", "sha256")
-_HEADER = re.compile(r"[\x20-\x7e]{1,128}")
-_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+READ_SECONDS = 15.0  # for each read of the socket: a file ends by MAX + READ seconds
+_FORM = {
+    "etag": re.compile(r'(W/)?"[0-9A-Za-z-]{1,64}"'),
+    "fetched": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}"),
+    "last_modified": re.compile(r"[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9:]{8} GMT"),
+    "sha256": re.compile(r"[0-9a-f]{64}"),
+}
+META = tuple(sorted(_FORM))
+_OURS = re.compile(r"\.[a-z0-9-]+(\.meta)?\.json\.tmp|[a-z0-9-]+(\.meta)?\.json")  # prepare's names
 RERUN = "run modcheck prepare"
 
 Open = Callable[[str, float], Any]  # (url, timeout) -> a response
@@ -103,13 +111,15 @@ def _parse(name: str, data: bytes) -> tuple[list[str], list[str]]:
 
 
 def _read(open_url: Open, url: str, clock: Callable[[], float]) -> tuple[bytes, Message]:
+    """The deadline starts with the request. The status line and each header line have only
+    READ_SECONDS for each read; the timeout-minutes of the job bounds them (Z1.4.1c, S-A2)."""
     deadline = clock() + MAX_SECONDS
     try:
-        with open_url(url, MAX_SECONDS) as response:
+        with open_url(url, READ_SECONDS) as response:
             if response.status != 200 or response.geturl() != url:
                 raise ToolError(f"{url}: HTTP {response.status} from {response.geturl()}")
             chunks, size = [], 0
-            while chunk := response.read(65536):
+            while chunk := response.read1(65536):  # read(n) would wait for all n bytes
                 size += len(chunk)
                 if size > MAX_BYTES:
                     raise ToolError(f"{url}: larger than {MAX_BYTES} bytes")
@@ -124,17 +134,30 @@ def _read(open_url: Open, url: str, clock: Callable[[], float]) -> tuple[bytes, 
         raise ToolError(f"{url}: {escape(str(getattr(exc, 'reason', exc)))[:200]}") from exc
 
 
-def _header(headers: Message, name: str, url: str) -> str:
+def _header(headers: Message, name: str, key: str, url: str) -> str:
     value = headers.get(name)
-    if not isinstance(value, str) or not _HEADER.fullmatch(value):
-        raise ToolError(f"{url}: no {name} of printable ASCII up to 128 characters")
+    if not isinstance(value, str) or not _FORM[key].fullmatch(value):
+        raise ToolError(f"{url}: no {name} of the expected form")
     return value
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction() or (path.is_file() and path.stat().st_nlink > 1)
+
+
+def _folder(cache: Path) -> Path:
+    folder = cache / DIRECTORY
+    if _linked(folder) or folder.resolve() != cache.resolve() / DIRECTORY:
+        raise ToolError(f"{folder} is a link; remove it and {RERUN}")
+    return folder
+
+
 def _write(path: Path, data: bytes) -> None:
-    """Atomic: a temporary file next to it, then a rename; prepare removes a leftover."""
+    """Atomic: a new temporary file next to it (never through a link), then a rename."""
     temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_bytes(data)
+    temporary.unlink(missing_ok=True)
+    with temporary.open("xb") as file:
+        file.write(data)
     temporary.replace(path)
 
 
@@ -161,20 +184,27 @@ def fetch(
             raise ToolError(f"{url}: x-amz-meta-sha256 is not the sha256 of the file")
         _parse(name, data)
         meta = {
-            "etag": _header(headers, "ETag", url),
+            "etag": _header(headers, "ETag", "etag", url),
             "fetched": datetime.now(UTC).date().isoformat(),
-            "last_modified": _header(headers, "Last-Modified", url),
+            "last_modified": _header(headers, "Last-Modified", "last_modified", url),
             "sha256": digest,
         }
         files.append((name, data, json.dumps(meta, indent=1) + "\n"))
-    folder = cache / DIRECTORY
-    folder.mkdir(parents=True, exist_ok=True)
-    for name, data, text in files:
-        _write(folder / f"{name}.json", data)
-        _write(folder / f"{name}.meta.json", text.encode())
-    for entry in os.scandir(folder):  # a file of an older list or an interrupted write
-        if entry.name not in expected(services) and entry.is_file(follow_symlinks=False):
-            Path(entry.path).unlink()
+    folder = _folder(cache)
+    for name in expected(services):
+        if _linked(temporary := folder / f".{name}.tmp"):
+            raise ToolError(f"{DIRECTORY}/{temporary.name} is a link; remove it and {RERUN}")
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, data, text in files:
+            _write(folder / f"{name}.json", data)
+            _write(folder / f"{name}.meta.json", text.encode())
+        for entry in os.scandir(folder):  # a file of an older list or an interrupted write
+            name = entry.name
+            if _OURS.fullmatch(name) and name not in expected(services) and entry.is_file():
+                Path(entry.path).unlink()
+    except OSError as exc:
+        raise ToolError(f"cannot write in {folder} ({type(exc).__name__}); {RERUN}") from exc
 
 
 @dataclass(frozen=True)
@@ -188,25 +218,31 @@ class Reference:
 
 def load(cache: Path, services: Sequence[str]) -> Reference:
     """The files of prepare, each with its .meta.json and its sha256; else a ToolError."""
-    folder = cache / DIRECTORY
+    folder = _folder(cache)
     try:
         found = sorted(entry.name for entry in os.scandir(folder))
     except OSError as exc:
         raise ToolError(f"no service reference in {folder}; {RERUN}") from exc
     if found != expected(services):
-        raise ToolError(f"the files of {folder} are not those of modcheck prepare; {RERUN}")
+        extra = ", ".join(sorted(set(found) - set(expected(services)))) or "-"
+        missing = ", ".join(sorted(set(expected(services)) - set(found))) or "-"
+        raise ToolError(
+            f"the files of {folder} are not those of modcheck prepare "
+            f"(extra: {escape(extra)}; missing: {missing}); {RERUN}"
+        )
     actions, keys, sources = {}, {}, []
     for name in (*services, GLOBAL):
-        data = (folder / f"{name}.json").read_bytes()
         try:
+            data = (folder / f"{name}.json").read_bytes()
             meta = loads((folder / f"{name}.meta.json").read_bytes())
+        except OSError as exc:
+            raise ToolError(f"{DIRECTORY}/{name}.json: {type(exc).__name__}; {RERUN}") from exc
         except ValueError, UnicodeError:
             meta = None
         if not (
             isinstance(meta, dict)
             and sorted(meta) == list(META)
-            and all(isinstance(meta[k], str) and _HEADER.fullmatch(meta[k]) for k in META)
-            and _DATE.fullmatch(meta["fetched"])
+            and all(isinstance(meta[k], str) and _FORM[k].fullmatch(meta[k]) for k in META)
         ):
             raise ToolError(f"{DIRECTORY}/{name}.meta.json is not of modcheck prepare; {RERUN}")
         digest = hashlib.sha256(data).hexdigest()

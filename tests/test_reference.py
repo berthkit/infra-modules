@@ -3,8 +3,10 @@
 import hashlib
 import io
 import json
+import os
 import ssl
 import sys
+import time
 import urllib.request
 import urllib.response
 from collections.abc import Callable
@@ -52,8 +54,11 @@ class Response:
     def geturl(self) -> str:
         return self.url
 
-    def read(self, size: int) -> bytes:
+    def read1(self, size: int) -> bytes:
         return self.stream.read(min(size, 4))  # small chunks: the limits apply per chunk
+
+    def read(self, size: int) -> bytes:
+        raise AssertionError("read(n) of a socket waits for n bytes, past any deadline")
 
     def __enter__(self) -> Response:
         return self
@@ -66,7 +71,7 @@ def server(**change: Any) -> Any:
     """open_url for fetch; change maps a part of a URL to a body or a whole Response."""
 
     def open_url(url: str, timeout: float) -> Response:
-        assert url in URLS and timeout == reference.MAX_SECONDS
+        assert url in URLS and timeout == reference.READ_SECONDS
         for part, value in change.items():
             if part in url:
                 return value if isinstance(value, Response) else Response(url, value)
@@ -96,12 +101,62 @@ def test_fetch_writes_each_file_and_its_meta(tmp_path: Path) -> None:
     assert not write_stale.exists()
 
 
+def test_prepare_removes_only_names_it_could_have_written(tmp_path: Path) -> None:
+    folder = prepared(tmp_path)
+    for name in ("kms.json", "kms.meta.json", ".kms.json.tmp", "notes.txt"):
+        (folder / name).write_text("x", encoding="utf-8")  # kms: a service off the list
+    prepared(tmp_path)
+    found = sorted(p.name for p in folder.iterdir())
+    assert found == sorted([*reference.expected(SERVICES), "notes.txt"])
+    with pytest.raises(ToolError, match=r"\(extra: notes\.txt; missing: -\); run modcheck"):
+        load(tmp_path, SERVICES)
+    (folder / "fakesvc.meta.json").replace(folder / "notes.txt")
+    with pytest.raises(ToolError, match=r"\(extra: notes\.txt; missing: fakesvc\.meta\.json\)"):
+        load(tmp_path, SERVICES)
+
+
+def link_to(target: Path, link: Path) -> None:
+    if sys.platform == "win32":  # a junction needs no privilege
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_a_linked_folder_or_temporary_file_is_refused(tmp_path: Path) -> None:
+    victim, cache = tmp_path / "victim", tmp_path / "cache"
+    victim.mkdir()
+    cache.mkdir()
+    (victim / "notes.txt").write_text("keep", encoding="utf-8")
+    link_to(victim, cache / reference.DIRECTORY)
+    for step in (lambda: fetch(cache, SERVICES, server()), lambda: load(cache, SERVICES)):
+        with pytest.raises(ToolError, match="service-reference is a link; remove it"):
+            step()
+    assert [p.name for p in victim.iterdir()] == ["notes.txt"]
+    folder = prepared(other := tmp_path / "other")
+    os.link(victim / "notes.txt", folder / ".fakesvc.json.tmp")  # a hard link out of the cache
+    with pytest.raises(ToolError, match=r"\.fakesvc\.json\.tmp is a link; remove it"):
+        fetch(other, SERVICES, server())
+    reference._write(folder / "fakesvc.json", b"{}")  # past the check: a new file, no link
+    assert (victim / "notes.txt").read_text(encoding="utf-8") == "keep"
+    (folder / "fakesvc.json").unlink()
+    (folder / "fakesvc.json").mkdir()  # not a file: an error, never a traceback
+    with pytest.raises(ToolError, match=r"^cannot write in .*Error\); run modcheck prepare$"):
+        fetch(other, SERVICES, server())
+    (folder / ".fakesvc.json.tmp").unlink(missing_ok=True)
+    with pytest.raises(ToolError, match=r"^service-reference/fakesvc.json: \w+Error; run modcheck"):
+        load(other, SERVICES)
+
+
 BAD = {
     "a wrong sum": (URLS[0], {"x-amz-meta-sha256": "0" * 64}, "is not the sha256"),
     "no sum": (URLS[0], {"x-amz-meta-sha256": ""}, "is not the sha256"),
-    "a header outside ASCII": (URLS[1], {"ETag": '"\u0435"'}, "no ETag of printable ASCII"),
-    "a long header": (URLS[1], {"Last-Modified": "x" * 129}, "no Last-Modified of printable"),
-    "an empty header": (URLS[1], {"ETag": ""}, "no ETag of printable"),
+    "a header outside ASCII": (URLS[1], {"ETag": '"\u0435"'}, "no ETag of the expected form"),
+    "a long header": (URLS[1], {"Last-Modified": "x" * 129}, "no Last-Modified of the expected"),
+    "an empty header": (URLS[1], {"ETag": ""}, "no ETag of the expected form"),
+    "a forged etag": (URLS[0], {"ETag": '"e1 sha256 0 fetched 2099-01-01"'}, "no ETag of the"),
+    "another date form": (URLS[0], {"Last-Modified": "2026-12-08T19:02:04Z"}, "no Last-Mod"),
 }
 
 
@@ -142,15 +197,21 @@ def test_the_size_limit_counts_the_bytes_read(
         fetch(tmp_path, SERVICES, server(fakesvc=big))
 
 
-def test_the_time_limit_is_for_the_whole_file(tmp_path: Path) -> None:
-    now = [0.0]
+class Slow(Response):
+    def read1(self, size: int) -> bytes:
+        time.sleep(0.1)  # each read is quick, the whole file is slow (~40 reads)
+        return super().read1(size)
 
-    def clock() -> float:
-        now[0] += 7.0  # each chunk takes 7 s; no single read is slow
-        return now[0]
 
-    with pytest.raises(ToolError, match="took longer than 60 s"):
-        fetch(tmp_path, SERVICES, server(), clock)
+def test_the_time_limit_is_for_the_whole_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reference, "MAX_SECONDS", 0.3)
+    start = time.monotonic()
+    with pytest.raises(ToolError, match="took longer than"):
+        fetch(tmp_path, SERVICES, server(fakesvc=Slow(URLS[0], body(URLS[0]))))
+    assert time.monotonic() - start < 1.5  # near the limit, not after the whole file
+    assert reference.READ_SECONDS < 60.0  # one read of the socket stays short too
 
 
 def test_another_status_or_address_is_an_error(tmp_path: Path) -> None:
@@ -258,6 +319,9 @@ BROKEN: dict[str, Callable[[Path], object]] = {
     "a meta with another date": lambda f: (f / "fakesvc.meta.json").write_text(
         json.dumps(meta_of(f, "fakesvc") | {"fetched": "21.12.2026"}), encoding="utf-8"
     ),
+    "a meta with a forged etag": lambda f: (f / "fakesvc.meta.json").write_text(
+        json.dumps(meta_of(f, "fakesvc") | {"etag": '"e1" sha256 \u0435'}), encoding="utf-8"
+    ),
     "a file changed after prepare": lambda f: (f / "fakesvc.json").write_bytes(
         json.dumps(SERVICE | {"Actions": [{"Name": "Other"}]}).encode()
     ),
@@ -307,11 +371,7 @@ def test_the_cache_is_never_inside_the_repository(
         with pytest.raises(ToolError, match="is inside"):
             outside(Path(str(repo / "Cache").upper()), repo)
     link = tmp_path / "link"
-    if sys.platform == "win32":  # a junction needs no privilege
-        import _winapi
-
-        _winapi.CreateJunction(str(repo), str(link))
-    else:
-        link.symlink_to(repo, target_is_directory=True)
-    with pytest.raises(ToolError, match="is inside"):
-        outside(link / "cache", repo)
+    link_to(repo, link)
+    for cache, tree in ((link / "cache", repo), (repo / "cache", link)):  # each side resolved
+        with pytest.raises(ToolError, match="is inside"):
+            outside(cache, tree)
