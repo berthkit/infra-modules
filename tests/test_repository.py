@@ -1,6 +1,7 @@
 """The files of the repository the checks rely on, and the contract with berthkit."""
 
 import ast
+import hashlib
 import json
 import re
 import tomllib
@@ -15,7 +16,15 @@ from modcheck import agent
 from modcheck.findings import ToolError
 from modcheck.isolation import Result
 from modcheck.state import WITH_DATA
-from modcheck.tools import CAPABILITIES, OPA_VERSION, PROVIDERS_LOCK, ROOT, TFLINT_CONFIG, check_opa
+from modcheck.tools import (
+    CAPABILITIES,
+    OPA_VERSION,
+    PROVIDERS_LOCK,
+    ROOT,
+    TFLINT_CONFIG,
+    check_opa,
+    lock_blocks,
+)
 
 BUILTINS = ROOT / "tests" / "data" / f"rego-builtins-opa-{OPA_VERSION}.txt"
 # Functions that read files, the network, the environment or the clock, or are random.
@@ -58,7 +67,19 @@ def test_the_provider_lock_is_exact_and_from_the_registry() -> None:
         "registry.opentofu.org/hashicorp/aws"
     ]
     assert '  version     = "6.74.0"\n' in text
-    assert text.count('"zh:') == text.count('"h1:') == 15  # signed hashes of three platforms
+    # tofu providers lock with OPENTOFU_ENFORCE_GPG_VALIDATION=true: one h1: for each of the
+    # four platforms, and the zh: sums of the signed SHA256SUMS (the comment of the file).
+    for block in lock_blocks(text).values():
+        assert block.count('"h1:') == 4 and block.count('"zh:') == 15
+    tofu = text[text.index("# This file is maintained automatically") :]
+    digest = hashlib.sha256(tofu.encode()).hexdigest()
+    assert f"(sha256 {digest})" in text.replace("\n# ", " ")
+
+
+def test_the_conventions_name_the_four_platforms_of_the_lock() -> None:
+    platforms = re.findall(r"-platform=(\w+)", PROVIDERS_LOCK.read_text(encoding="utf-8"))
+    text = (ROOT / "docs" / "conventions.md").read_text(encoding="utf-8")
+    assert len(platforms) == 4 and all(f"`{platform}`" in text for platform in platforms)
 
 
 def test_the_rego_functions_are_the_reviewed_allow_list() -> None:
