@@ -150,3 +150,50 @@ def test_linked_platform_module_or_fixture_directories_fail(tmp_path: Path, rel:
     if rel == "aws/m2":
         _, inner = copy_module(repo, rel, tmp_path / "copy")
         assert [(f.code, f.path) for f in inner] == [("MODULE-FILES-001", "")]
+
+
+ATTRIBUTES = "* text=auto eol=lf\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "paths"),
+    [
+        ({"aws/.gitattributes": "m1/outputs.tf export-subst\n"}, ["aws/.gitattributes"]),
+        ({"scaleway/ss/.gitattributes": "*.tf -text\n"}, ["scaleway/ss/.gitattributes"]),
+        ({"aws/m1/tests/.gitattributes": ""}, ["aws/m1/tests/.gitattributes"]),
+        (
+            {".gitattributes": "* text=auto eol=lf\nmonitoring.tf export-ignore\n"},
+            [".gitattributes"],
+        ),
+        ({".gitattributes": "* text=auto eol=crlf\n"}, [".gitattributes"]),
+    ],
+)
+def test_attributes_that_can_change_a_package_fail(
+    tmp_path: Path, files: dict[str, str], paths: list[str]
+) -> None:
+    # git archive applies them: a package would differ from the reviewed tree.
+    repo = write(tmp_path, {"aws/m1/main.tf": "", "scaleway/ss/main.tf": "", **files})
+    _, findings = select(repo, [])
+    found = [(f.code, f.path) for f in findings if f.code == "MODULE-FILES-004"]
+    assert found == [("MODULE-FILES-004", path) for path in paths]
+    assert "Remove the file" in findings[0].line()
+
+
+@pytest.mark.parametrize("text", [ATTRIBUTES, ATTRIBUTES.strip()])
+def test_the_root_attributes_of_this_repository_pass(tmp_path: Path, text: str) -> None:
+    repo = write(
+        tmp_path, {"aws/m1/main.tf": "", ".gitattributes": text, "docs/.gitattributes": ""}
+    )
+    assert select(repo, []) == (["aws/m1"], [])  # outside aws/ and scaleway/: package_check
+
+
+def test_the_repository_has_one_gitattributes_with_the_allowed_text() -> None:
+    root = Path(__file__).resolve().parents[1]
+    skip = {".git", ".venv", ".mypy_cache", ".ruff_cache", ".pytest_cache", "__pycache__"}
+    found = sorted(
+        p.relative_to(root).as_posix()
+        for p in root.rglob(".gitattributes")
+        if not skip & set(p.relative_to(root).parts)
+    )
+    assert found == [".gitattributes"]
+    assert (root / ".gitattributes").read_bytes() == ATTRIBUTES.encode()
