@@ -2,18 +2,22 @@
 
 import io
 import json
+import re
+import shutil
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from conftest import TOOLS, FakeRunner, answer, write
-from modcheck import cli
+from modcheck import cli, reference
 from modcheck.agent import current_platform
 from modcheck.findings import ToolError, escape
 from modcheck.isolation import Result
 from modcheck.tools import CAPABILITIES, PROVIDERS_LOCK, TFLINT_CONFIG, check_mirror
+from test_reference import LAST, server  # the fake host of the service reference: no network
 
 EMPTY = "managed: []\ndata: []\nephemeral: []\n"
 MODULE = {"aws/m1/main.tf": "", "aws/m1/tests/plan.tftest.hcl": "", "aws/m1/policy/a.rego": ""}
@@ -187,10 +191,21 @@ def fake_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[FakeRunn
         made.append(FakeRunner(answer({}, {})))
         return made[-1]
 
+    def fetch(cache: Path, services: Sequence[str]) -> None:
+        made.append(FakeRunner(answer()))  # marks the fetch among the runners
+        reference.fetch(cache, services, server())
+
     monkeypatch.setattr(cli, "verified_tools", lambda bin_dir, plugins: TOOLS)
     monkeypatch.setattr(cli, "Isolation", isolation)
+    monkeypatch.setattr(cli, "SERVICES", ("fakesvc",))
+    monkeypatch.setattr(cli, "fetch", fetch)
     mirror(tmp_path / "cache", current_platform())
+    reference.fetch(tmp_path / "cache", ("fakesvc",), server())
     return made
+
+
+def never_fetch(cache: Path, services: Sequence[str]) -> None:
+    raise AssertionError("check fetched the service reference")
 
 
 def check_args(tmp_path: Path, repo: Path) -> list[str]:
@@ -228,7 +243,7 @@ def test_the_report_is_printable_ascii_for_any_code_page(
     assert cli.main(check_args(tmp_path, repo)) == 2
     report = pipe.getvalue().decode("ascii")  # fails on anything but ASCII
     escaped = "\\u202a\\u202b\\u202c\\u202d\\u202e\\u2066\\u2067\\u2068\\u2069"
-    assert report.startswith(f"MODULE-FILES-001 aws/bad/\\u0444{escaped}.tf: ")
+    assert report.splitlines()[2].startswith(f"MODULE-FILES-001 aws/bad/\\u0444{escaped}.tf: ")
 
 
 @pytest.mark.usefixtures("fake_check")
@@ -242,14 +257,93 @@ def test_a_tool_error_in_one_module_is_exit_code_1(
     repo = write(tmp_path / "repo", {"aws/ok/main.tf": "", "aws/ok/tests/a.tftest.hcl": ""})
     assert cli.main(check_args(tmp_path, repo)) == 1
     out = capsys.readouterr().out.splitlines()
-    assert out[0] == "ERROR aws/ok: tofu show -json -module=. ended with code 1: Error"
+    assert out[2] == "ERROR aws/ok: tofu show -json -module=. ended with code 1: Error"
 
 
 def test_prepare_builds_the_mirror_outside_any_module(
-    tmp_path: Path, fake_check: list[FakeRunner]
+    tmp_path: Path, fake_check: list[FakeRunner], capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert cli.main(["prepare", "--bin-dir", str(tmp_path), "--cache", str(tmp_path / "c")]) == 0
     argv, cwd = fake_check[0].calls[0]
     assert argv[1:3] == ["providers", "mirror"] and argv[-1] == str(tmp_path / "c" / "mirror")
     assert fake_check[0].listings[0] == [".terraform.lock.hcl", "versions.tf"]
     assert cwd.name == "providers" and not cwd.is_relative_to(PROVIDERS_LOCK.parent)
+    # The service reference after the mirror and the check of opa, then readable by check.
+    assert len(fake_check) == 3 and fake_check[-1].calls == []
+    assert reference.load(tmp_path / "c", ("fakesvc",)).sources
+    folder = tmp_path / "c" / reference.DIRECTORY
+    assert capsys.readouterr().out.splitlines()[-1].endswith(f", service reference in {folder}")
+
+
+def test_the_report_starts_with_the_sources_of_the_reference(
+    tmp_path: Path,
+    fake_check: list[FakeRunner],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "fetch", never_fetch)
+    sources = list(reference.load(tmp_path / "cache", ("fakesvc",)).sources)
+    pattern = 'SOURCE service-reference {} last-modified "{}" etag "e1" sha256 [0-9a-f]{{64}} '
+    pattern += "fetched [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}"
+    names = ["fakesvc.json", "global-condition-keys.json"]
+    for name, line in zip(names, sources, strict=True):
+        assert re.fullmatch(pattern.format(re.escape(name), re.escape(LAST)), line)
+    files = {"aws/ok/main.tf": "", "aws/ok/tests/a.tftest.hcl": "", "aws/ok/types.yaml": EMPTY}
+    repo = write(tmp_path / "repo", files)
+    for code in (0, 2):
+        if code:
+            write(repo, {"aws/bad/main.tf": ""})
+        assert cli.main(check_args(tmp_path, repo)) == code
+        out = capsys.readouterr().out.splitlines()
+        assert out[:2] == sources and len(out) > 2
+        assert not any(line.startswith("SOURCE") for line in out[2:])
+
+
+@pytest.mark.parametrize("broken", ["missing", "changed", "extra"])
+def test_check_needs_the_reference_before_any_module(
+    tmp_path: Path,
+    fake_check: list[FakeRunner],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    broken: str,
+) -> None:
+    monkeypatch.setattr(cli, "fetch", never_fetch)
+    folder = tmp_path / "cache" / reference.DIRECTORY
+    if broken == "missing":
+        shutil.rmtree(folder)
+    else:
+        (folder / ("fakesvc.json" if broken == "changed" else "x.json")).write_bytes(b"{}")
+    repo = write(tmp_path / "repo", {"scaleway/ok/main.tf": "", "scaleway/ok/types.yaml": EMPTY})
+    fake_check.clear()
+    for modules in ([], ["scaleway/ok"], ["aws/none"]):  # without aws_*, or a bad selection
+        assert cli.main([*check_args(tmp_path, repo), *modules]) == 1
+        out = capsys.readouterr().out.splitlines()
+        assert len(out) == 1 and re.fullmatch(r"ERROR: .*; run modcheck prepare", out[0])
+    assert fake_check == []  # no runner: neither opa nor a module
+
+
+def test_the_cache_is_refused_inside_the_repository(
+    tmp_path: Path,
+    fake_check: list[FakeRunner],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "ROOT", tmp_path / "root")  # a failure writes nothing in ROOT
+    repo = write(tmp_path / "repo", {"aws/ok/main.tf": ""})
+    inside = tmp_path / "root" / "cache"
+    fake_check.clear()
+    for command, cache, more in (
+        ("prepare", inside, []),
+        ("check", inside, ["--repo", str(repo)]),
+        ("check", repo / "c", ["--repo", str(repo)]),
+    ):
+        args = [command, "--bin-dir", str(tmp_path), "--cache", str(cache), *more]
+        assert cli.main(args) == 1
+        assert re.fullmatch(r"ERROR: --cache .* is inside .*", capsys.readouterr().out.strip())
+    assert fake_check == [] and not inside.exists() and not (repo / "c").exists()
+
+
+def test_services_are_prefixes_of_the_reference() -> None:
+    assert all(re.fullmatch("[a-z0-9-]+", prefix) for prefix in cli.SERVICES)
+    assert tuple(sorted(set(cli.SERVICES))) == cli.SERVICES
+    assert reference.GLOBAL not in cli.SERVICES

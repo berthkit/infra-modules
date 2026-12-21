@@ -2,9 +2,10 @@
 
 Order for each module: the copy with the allow list of files, conftest parse of exactly
 the copied files, the allow list of blocks, data protection, the shape of the test files;
-only then the first OpenTofu process (tofu show) and the tools. Exit codes: 0 every step of
-every module ran and passed, 1 an error (a tool, a timeout, an argument, an empty
-selection), 2 findings.
+only then the first OpenTofu process (tofu show) and the tools. Before any module, check
+reads the AWS service reference of prepare. Exit codes: 0 every step of every module ran
+and passed, 1 an error (a tool, a timeout, an argument, an empty selection, no service
+reference), 2 findings.
 """
 
 import argparse
@@ -18,6 +19,7 @@ from modcheck.blocks import ParseFailed, block_findings, parse
 from modcheck.findings import Finding, ToolError, escape
 from modcheck.functions import text_findings
 from modcheck.isolation import Isolation, Runner
+from modcheck.reference import DIRECTORY, fetch, load, outside
 from modcheck.state import state_findings
 from modcheck.steps import Steps
 from modcheck.tftest import coverage_findings, run_count, static_findings
@@ -32,6 +34,11 @@ from modcheck.tools import (
 )
 from modcheck.types import FILE, type_findings
 from modcheck.workspace import UsageError, copy_module, select
+
+# The service prefixes whose files modcheck prepare fetches (the index of the service
+# reference, https://servicereference.us-east-1.amazonaws.com/, 2026-12-21); the check of
+# IAM policies (Z1.4.1c, part B) takes this list over with its use.
+SERVICES: tuple[str, ...] = ("s3",)
 
 
 def check_module(
@@ -80,8 +87,11 @@ def check_module(
 
 
 def check(bin_dir: Path, cache: Path, repo: Path, keys: Sequence[str]) -> int:
+    outside(cache, ROOT, repo)
     tools = verified_tools(bin_dir, cache / "tflint-plugins")
     check_mirror(cache, current_platform())
+    # Before the selection and any module: no module is checked without it (offline).
+    sources = load(cache, SERVICES).sources
     modules, findings = select(repo, keys)
     lines, errors = [], []
     with tempfile.TemporaryDirectory(prefix="modcheck-", ignore_cleanup_errors=True) as tmp:
@@ -97,13 +107,14 @@ def check(bin_dir: Path, cache: Path, repo: Path, keys: Sequence[str]) -> int:
                 continue
             lines += more
             findings += found
-    for line in [*lines, *(f.line() for f in sorted(findings)), *errors]:
+    for line in [*sources, *lines, *(f.line() for f in sorted(findings)), *errors]:
         print(escape(line))
     print(f"modcheck: {len(modules)} modules, {len(findings)} findings, {len(errors)} errors")
     return 1 if errors else 2 if findings else 0
 
 
 def prepare(bin_dir: Path, cache: Path) -> int:
+    outside(cache, ROOT)
     tools = verified_tools(bin_dir, cache / "tflint-plugins")
     with tempfile.TemporaryDirectory(prefix="modcheck-", ignore_cleanup_errors=True) as tmp:
         work = Path(tmp)
@@ -111,7 +122,9 @@ def prepare(bin_dir: Path, cache: Path) -> int:
         build_mirror(online, tools["tofu"], cache, work / "providers", current_platform())
         (work / "neutral").mkdir()
         check_opa(Isolation(work / "offline", cache), tools["conftest"], work / "neutral")
-    print(f"modcheck: tools match the lock, mirror in {cache / 'mirror'}")
+    fetch(cache, SERVICES)  # the network: one fixed AWS host, no credentials
+    mirror, folder = cache / "mirror", cache / DIRECTORY
+    print(f"modcheck: tools match the lock, mirror in {mirror}, service reference in {folder}")
     return 0
 
 
