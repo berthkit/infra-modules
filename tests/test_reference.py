@@ -19,7 +19,7 @@ import pytest
 
 from modcheck import reference
 from modcheck.findings import ToolError
-from modcheck.reference import GLOBAL, HOST, Reference, fetch, load, outside
+from modcheck.reference import GLOBAL, Reference, fetch, load, outside
 
 SERVICES = ("fakesvc",)
 SERVICE = {
@@ -30,7 +30,8 @@ SERVICE = {
 }
 GLOBAL_KEYS = [{"Name": "aws:SecureTransport"}, {"Name": "aws:RequestTag/${TagKey}"}]
 LAST = "Tue, 08 Dec 2026 19:02:04 GMT"
-URLS = [f"{HOST}fakesvc/fakesvc.json", f"{HOST}{GLOBAL}.json"]
+SITE = "https://servicereference.us-east-1.amazonaws.com/v1/"  # of ADR-041, not HOST
+URLS = [f"{SITE}fakesvc/fakesvc.json", f"{SITE}{GLOBAL}.json"]
 
 
 def body(url: str) -> bytes:
@@ -108,10 +109,13 @@ def test_prepare_removes_only_names_it_could_have_written(tmp_path: Path) -> Non
     prepared(tmp_path)
     found = sorted(p.name for p in folder.iterdir())
     assert found == sorted([*reference.expected(SERVICES), "notes.txt"])
-    with pytest.raises(ToolError, match=r"\(extra: notes\.txt; missing: -\); run modcheck"):
-        load(tmp_path, SERVICES)
+    with pytest.raises(ToolError, match=r"\(extra: notes\.txt; missing: -\); remove the extra"):
+        load(tmp_path, SERVICES)  # prepare keeps notes.txt: rerunning it alone would not help
     (folder / "fakesvc.meta.json").replace(folder / "notes.txt")
     with pytest.raises(ToolError, match=r"\(extra: notes\.txt; missing: fakesvc\.meta\.json\)"):
+        load(tmp_path, SERVICES)
+    (folder / "notes.txt").unlink()
+    with pytest.raises(ToolError, match=r"\(extra: -; missing: fakesvc\.meta\.json\); run mod"):
         load(tmp_path, SERVICES)
 
 
@@ -142,7 +146,7 @@ def test_a_linked_folder_or_temporary_file_is_refused(tmp_path: Path) -> None:
     assert (victim / "notes.txt").read_text(encoding="utf-8") == "keep"
     (folder / "fakesvc.json").unlink()
     (folder / "fakesvc.json").mkdir()  # not a file: an error, never a traceback
-    with pytest.raises(ToolError, match=r"^cannot write in .*Error\); run modcheck prepare$"):
+    with pytest.raises(ToolError, match=r"^cannot write in .*Error\); remove it and run"):
         fetch(other, SERVICES, server())
     (folder / ".fakesvc.json.tmp").unlink(missing_ok=True)
     with pytest.raises(ToolError, match=r"^service-reference/fakesvc.json: \w+Error; run modcheck"):
@@ -158,6 +162,14 @@ BAD = {
     "a forged etag": (URLS[0], {"ETag": '"e1 sha256 0 fetched 2099-01-01"'}, "no ETag of the"),
     "another date form": (URLS[0], {"Last-Modified": "2026-12-08T19:02:04Z"}, "no Last-Mod"),
 }
+
+
+def test_a_missing_sum_writes_nothing(tmp_path: Path) -> None:
+    unsummed = Response(URLS[0], body(URLS[0]))
+    del unsummed.headers["x-amz-meta-sha256"]  # not empty: absent
+    with pytest.raises(ToolError, match="x-amz-meta-sha256 is not the sha256"):
+        fetch(tmp_path, SERVICES, server(fakesvc=unsummed))
+    assert not (tmp_path / reference.DIRECTORY).exists()
 
 
 @pytest.mark.parametrize("case", sorted(BAD))

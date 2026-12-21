@@ -204,7 +204,8 @@ def fetch(
             if _OURS.fullmatch(name) and name not in expected(services) and entry.is_file():
                 Path(entry.path).unlink()
     except OSError as exc:
-        raise ToolError(f"cannot write in {folder} ({type(exc).__name__}); {RERUN}") from exc
+        error = type(exc).__name__  # e.g. a file or a directory where prepare writes (FD-1)
+        raise ToolError(f"cannot write in {folder} ({error}); remove it and {RERUN}") from exc
 
 
 @dataclass(frozen=True)
@@ -226,9 +227,10 @@ def load(cache: Path, services: Sequence[str]) -> Reference:
     if found != expected(services):
         extra = ", ".join(sorted(set(found) - set(expected(services)))) or "-"
         missing = ", ".join(sorted(set(expected(services)) - set(found))) or "-"
+        clean = "remove the extra entries; " if set(found) - set(expected(services)) else ""
         raise ToolError(
             f"the files of {folder} are not those of modcheck prepare "
-            f"(extra: {escape(extra)}; missing: {missing}); {RERUN}"
+            f"(extra: {escape(extra)}; missing: {missing}); {clean}{RERUN}"
         )
     actions, keys, sources = {}, {}, []
     for name in (*services, GLOBAL):
