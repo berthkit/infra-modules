@@ -48,4 +48,4 @@ A client takes the package only by digest (`oci://ghcr.io/berthkit/infra-modules
 
 - GitHub runs `release.yml` from the tagged commit. Never rename it: its path is part of every attestation.
 - A released version is never deleted or moved; a fix is a new version. A run that finds the OCI tag with another digest fails.
-- Until IAM policies are checked by Access Analyzer, no module is released whose code has an IAM action other than the `s3:*` deny of `aws/s3-bucket`.
+- Every action and condition key written in an `aws_iam_policy_document` of a module, and in the documents planned by its real test file, passes the check of `modcheck` against the AWS service reference; documents from `jsonencode` and from inputs are checked only by the plan of the test and the review of the module, and the checks of IAM Access Analyzer come later (Z1.4.1e).

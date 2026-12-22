@@ -46,7 +46,9 @@ run `check` with the same data directory. `<cache>` takes about 1 GB (the provid
 `prepare` also fetches the AWS service reference without credentials, one file per service
 prefix and the global condition keys from `https://servicereference.us-east-1.amazonaws.com/`,
 to `<cache>/service-reference/`; `check` reads it offline, prints its `SOURCE` lines first
-and ends with code 1 without it. Both refuse a `<cache>` inside the repository.
+and ends with code 1 without it. Both refuse a `<cache>` inside the repository. The
+connection trusts the certificates of the system and of `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+Only the current user may write to `<cache>`: `check` trusts the reference in it.
 
 `check` takes every module under `aws/` and `scaleway/`, or the modules given as
 `<platform>/<name>`; `--repo <path>` checks another tree (for example `tests/fixtures`).
@@ -54,17 +56,25 @@ It needs no credentials and no network.
 
 For each module, `check` copies the allowed files to a temporary directory, checks the files,
 the blocks, data protection, the test files and the functions, then compares `types.yaml` with the types of
-`tofu show`, and only then runs `fmt`, `init`, `validate`, `tofu test`, tflint, Checkov and
-`conftest verify` (skipped without `policy/`) on the copy.
+`tofu show`, and only then runs `fmt`, `init`, `validate`, `tofu test` (then the IAM check of
+its plans), tflint, Checkov and `conftest verify` (skipped without `policy/`) on the copy.
 
 Exit codes: `0` every step of every module ran and passed, `1` an error (a missing or
-changed tool, an incomplete mirror, a timeout, a wrong argument, nothing to check), `2`
-findings. After a failed `fmt`, `init` or `validate` the later steps are `SKIP` lines.
+changed tool, an incomplete mirror, no service reference, a `--cache` inside the
+repository, a timeout, a wrong argument, nothing to check), `2` findings. After a failed
+`fmt`, `init` or `validate` the later steps are `SKIP` lines, and so is `iam` after a failed
+`tofu test`.
 
-The report has one line per step (`STEP <module>: <step> exit <code>`), one per skipped step
+The report starts with one line per file of the service reference
+(`SOURCE service-reference <file> last-modified "…" etag "…" sha256 <hex> fetched <date>`),
+then has one line per step (`STEP <module>: <step> exit <code>`), one per skipped step
 (`SKIP`), and one per finding, sorted, in the form
-`<code> <module>/<file>: <what is wrong>. <what to do>.` Anything but printable ASCII in
-a line (a file name, the output of a tool) is written as `\uXXXX`.
+`<code> <module>/<file>: <what is wrong>. <what to do>.` The IAM check has its own step line,
+`STEP <module>: iam <n> documents checked, <k> policy documents in code`: `<n>` counts the
+policy attributes of resource blocks (type, name and attribute, once over every run and every
+instance) with a planned document that was checked, `<k>` the `data "aws_iam_policy_document"`
+blocks in the code. Anything but printable ASCII in a line (a file name, the output of a
+tool) is written as `\uXXXX`.
 
 | Code | Finding |
 | --- | --- |
@@ -79,6 +89,7 @@ a line (a file name, the output of a tool) is written as `\uXXXX`.
 | `MODULE-TYPES-001` … `-005` | a type outside `types.yaml`, a listed type not in the code, a forbidden type, an ephemeral type, a wrong `types.yaml` |
 | `MODULE-FUNC-001` / `-002` | a function that reads files or paths of the host, `path.cwd` or `core::`; a `tflint-ignore` comment |
 | `MODULE-CHECKOV-001` … `-003` | a failed check, a file not scanned, a skip without a reason |
+| `MODULE-IAM-001` … `-004` | an action or condition key outside the AWS service reference, `Allow` with `NotAction`; a policy that cannot be checked; a type `aws_*` without its entry in `POLICY_ATTRIBUTES`; `aws_iam_policy_document` with dynamic blocks or expressions in actions, effect or condition keys |
 
 ## Development
 

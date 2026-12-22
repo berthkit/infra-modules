@@ -98,14 +98,34 @@ A changed suffix replaces the alarm or the dashboard in every deployment (no dat
 
 ## IAM and resource policies
 
-- Write the document with `aws_iam_policy_document` or `jsonencode`.
-- Build ARNs from inputs, `data.aws_partition`, `data.aws_region` and
-  `data.aws_caller_identity`, never from attributes of managed resources. The document is
-  then known at plan time without credentials.
-- One test file plans the real document with the `aws` provider and fake keys (see Tests)
-  and asserts the exact list of actions and condition keys. Under `mock_provider` the
-  `json` attribute of a policy document is a random string, so assertions on it check
-  nothing.
+- Write the document with `aws_iam_policy_document` or `jsonencode`. In
+  `aws_iam_policy_document`, `actions`, `not_actions`, `effect` and each condition
+  `variable` are literals, without `dynamic "statement"` or `dynamic "condition"`
+  (`MODULE-IAM-004`); an optional statement is its own document joined by
+  `source_policy_documents`. `resources`, `principals` and `values` may use inputs.
+- Build ARNs from inputs, `data.aws_partition` and `data.aws_region`, never from attributes
+  of managed resources or `data.aws_caller_identity`. The document is then known at plan
+  time without credentials or network.
+- One test file plans the real document with the `aws` provider and fake keys, without
+  `mock_provider`, `override_data` or `override_resource` (see Tests), and asserts the exact
+  list of actions and condition keys. Under `mock_provider` the `json` attribute of a policy
+  document is a random string, so assertions on it check nothing.
+- `modcheck check` matches each action and condition key, in `Allow` and `Deny`, against
+  the AWS service reference of `modcheck prepare` (`MODULE-IAM-001`): the literals of every
+  `aws_iam_policy_document`, and every policy attribute the code sets, in the plans of the
+  real test files after a passed `tofu test`. An action has a prefix of `SERVICES` and `*`
+  or `?` only in its name; `Allow` with `NotAction` is a finding; a condition key outside
+  the reference needs a reviewed entry in `EXTRA_CONDITION_KEYS`.
+- A policy attribute the code sets is planned and known: unknown, `null` in every run, never
+  planned or not a document is `MODULE-IAM-002`, and so is a module with
+  `aws_iam_policy_document` and no checked document. An attribute the code does not set is
+  the provider's value and is not checked.
+- Every managed type `aws_*` has an entry in `POLICY_ATTRIBUTES` of `src/modcheck/iam.py`
+  with its policy attributes, added in the review of the module (`MODULE-IAM-003`). A policy
+  in a nested block (`aws_iam_role.inline_policy`) or in an `output` needs code first.
+- Not checked: `Principal`, `Resource`, the operators of conditions, the breadth of an
+  action, policies attached by ARN; a document from `jsonencode` or an input only with the
+  values of the test. The review of the module covers them.
 
 ## Tests
 
@@ -132,6 +152,8 @@ A changed suffix replaces the alarm or the dashboard in every deployment (no dat
   ```
 
 - Every `run` block passes; a left `errored_test.tfstate` is a finding.
+- `modcheck` runs `tofu test -verbose`, which prints every planned value, `sensitive` ones
+  too: never give a test real values in `variables`.
 
 ## Rego
 
