@@ -33,6 +33,18 @@ ADVICE = {
     "prevent_destroy = true, the literal (docs/conventions.md, Data protection).",
     "MODULE-STATE-002": "Do not remove a resource with data in a module; the plan check of the "
     "tool decides (docs/conventions.md, Data protection).",
+    "MODULE-IAM-001": "Use an action or condition key of the AWS service reference with a service "
+    "prefix of SERVICES, and no Allow with NotAction; a key outside it needs a reviewed entry in "
+    "EXTRA_CONDITION_KEYS (docs/conventions.md, IAM and resource policies).",
+    "MODULE-IAM-002": "Plan the policy with the aws provider and fake keys, without mocks or "
+    "overrides, in one test file, set the policy attribute in code and build it from values "
+    "known at plan time (docs/conventions.md, Tests).",
+    "MODULE-IAM-003": "Add the type to POLICY_ATTRIBUTES in src/modcheck/iam.py with its policy "
+    "attributes, in the review of the module.",
+    "MODULE-IAM-004": "Write actions, not_actions, effect and condition variables of "
+    "aws_iam_policy_document as literals, without dynamic blocks; put an optional statement in "
+    "its own document joined by source_policy_documents (docs/conventions.md, IAM and resource "
+    "policies).",
 }
 
 # Anything but printable ASCII: controls, line separators, marks of text direction, and
