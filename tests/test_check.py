@@ -16,7 +16,9 @@ from modcheck import cli, reference
 from modcheck.agent import current_platform
 from modcheck.findings import ToolError, escape
 from modcheck.isolation import Result
+from modcheck.tftest import SKIPS
 from modcheck.tools import CAPABILITIES, PROVIDERS_LOCK, TFLINT_CONFIG, check_mirror
+from test_iam import REFERENCE  # the fake service fakesvc
 from test_reference import LAST, server  # the fake host of the service reference: no network
 
 EMPTY = "managed: []\ndata: []\nephemeral: []\n"
@@ -28,6 +30,8 @@ SHOW = {
     "root_module": {"resources": [{"mode": "data", "type": "aws_partition"}]},
 }
 MOCKED = {"run": {"plan": [{"command": "${plan}"}]}, "mock_provider": {"aws": [{}]}}
+TESTS = {"tests/plan.tftest.hcl": MOCKED}
+PROVIDER = {"access_key": "offline", "secret_key": "offline"} | dict.fromkeys(SKIPS, True)
 ALL = ["conftest parse", "tofu show", "tofu fmt", "tofu init", "tofu validate", "tofu test"]
 ALL += ["tflint --config", "checkov", "conftest verify"]
 
@@ -35,7 +39,7 @@ ALL += ["tflint --config", "checkov", "conftest verify"]
 def run_check(tmp_path: Path, files: dict[str, str], reply: Any = None) -> FakeRunner:
     repo = write(tmp_path / "repo", files)
     runner = FakeRunner(reply or answer({"tests/plan.tftest.hcl": MOCKED}, SHOW))
-    lines, findings = cli.check_module(runner, TOOLS, repo, "aws/m1", tmp_path / "work")
+    lines, findings = cli.check_module(runner, TOOLS, repo, "aws/m1", tmp_path / "work", REFERENCE)
     runner.findings = findings  # type: ignore[attr-defined]
     runner.lines = lines  # type: ignore[attr-defined]
     for _, cwd in runner.calls:  # never in the repository: in the copy or a neutral directory
@@ -119,10 +123,55 @@ def test_an_unmocked_provider_stops_after_show(tmp_path: Path) -> None:
     assert runner.findings[0].code == "MODULE-TEST-003"  # type: ignore[attr-defined]
 
 
+DYNAMIC: dict[str, Any] = {
+    "data": {"aws_iam_policy_document": {"d": [{"dynamic": {"statement": [{}]}}]}}
+}
+
+
 def test_a_type_outside_the_list_stops_after_show(tmp_path: Path) -> None:
-    runner = run_check(tmp_path, {**MODULE, "aws/m1/types.yaml": EMPTY})
+    reply = answer({"main.tf": DYNAMIC, **TESTS}, SHOW)  # D12 findings are kept (WA5, WA6)
+    runner = run_check(tmp_path, {**MODULE, "aws/m1/types.yaml": EMPTY}, reply)
     assert runner.tools() == ["conftest parse", "tofu show"]
-    assert [f.code for f in runner.findings] == ["MODULE-TYPES-001"]  # type: ignore[attr-defined]
+    codes = sorted(f.code for f in runner.findings)  # type: ignore[attr-defined]
+    assert codes == ["MODULE-IAM-004", "MODULE-TYPES-001"]
+
+
+def test_iam_003_stops_before_tofu_and_the_rule_on_documents_stops_nothing(
+    tmp_path: Path,
+) -> None:
+    topic: dict[str, Any] = {"resource": {"aws_sns_topic": {"t": [{}]}}} | DYNAMIC
+    runner = run_check(tmp_path, MODULE, answer({"main.tf": topic, **TESTS}, SHOW))
+    assert runner.tools() == ["conftest parse"]
+    lines = [f.line() for f in runner.findings]  # type: ignore[attr-defined]
+    assert [line[:14] for line in lines] == ["MODULE-IAM-003", "MODULE-IAM-004"]
+    assert "Add the type to POLICY_ATTRIBUTES" in lines[0] and "as literals" in lines[1]
+    runner = run_check(tmp_path / "2", MODULE, answer({"main.tf": DYNAMIC, **TESTS}, SHOW))
+    assert runner.tools() == ALL  # WA5: tofu test still runs
+    assert sorted(f.code for f in runner.findings) == ["MODULE-IAM-002", "MODULE-IAM-004"]  # type: ignore[attr-defined]
+    assert "STEP aws/m1: iam 0 documents checked, 1 policy documents in code" in runner.lines  # type: ignore[attr-defined]
+
+
+def test_the_documents_planned_by_a_real_test_file_are_checked(tmp_path: Path) -> None:
+    real = {"run": {"p": [{"command": "${plan}"}]}, "provider": {"aws": [PROVIDER]}}
+    code = {"resource": {"aws_s3_bucket_policy": {"this": [{"policy": "${data.d.json}"}]}}}
+    document = {"Statement": {"Effect": "Deny", "Action": "fakesvc:Nope", "Resource": "*"}}
+    after = {"after": {"policy": json.dumps(document)}, "after_unknown": {}}
+    change = {"mode": "managed", "type": "aws_s3_bucket_policy", "name": "this", "change": after}
+    change["address"] = "aws_s3_bucket_policy.this"
+    plan: dict[str, Any] = {"type": "test_plan", "@testfile": "tests\\plan.tftest.hcl"}
+    plan["test_plan"] = {"resource_changes": [change]}
+
+    def reply(argv: list[str], cwd: Path) -> Result:
+        done = answer({"main.tf": code, "tests/plan.tftest.hcl": real}, SHOW)(argv, cwd)
+        return Result(0, f"{done.stdout}\n{json.dumps(plan)}", "") if "test" in argv else done
+
+    runner = run_check(tmp_path, MODULE, reply)
+    assert "STEP aws/m1: iam 1 documents checked, 0 policy documents in code" in runner.lines  # type: ignore[attr-defined]
+    [finding] = runner.findings  # type: ignore[attr-defined]
+    assert finding.line().startswith(
+        "MODULE-IAM-001 aws/m1/tests/plan.tftest.hcl: aws_s3_bucket_policy.this policy: action "
+        "fakesvc:Nope is not in the service reference. Use an action or condition key"
+    )
 
 
 def test_without_policy_conftest_verify_is_skipped(tmp_path: Path) -> None:
@@ -147,8 +196,8 @@ def test_a_failed_step_is_a_finding(tmp_path: Path) -> None:
         "MODULE-TOOL-001 aws/m1: tofu validate ended with code 3: Error:\\u001b[31m bad. "
         "Fix what the tool reports; run modcheck check again."
     )
-    later = ["tofu test", "tflint", "checkov", "conftest verify"]
-    assert runner.lines[-4:] == [f"SKIP aws/m1: {s} (after tofu validate failed)" for s in later]  # type: ignore[attr-defined]
+    later = ["tofu test", "iam", "tflint", "checkov", "conftest verify"]
+    assert runner.lines[-5:] == [f"SKIP aws/m1: {s} (after tofu validate failed)" for s in later]  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(
@@ -160,7 +209,8 @@ def test_a_failed_tofu_show_is_an_error_never_a_pass(tmp_path: Path, show: Resul
 
     runner = FakeRunner(reply)
     with pytest.raises(ToolError, match=f"^tofu show -json -module=. ended with code {show.code}"):
-        cli.check_module(runner, TOOLS, write(tmp_path / "r", MODULE), "aws/m1", tmp_path / "w")
+        repo = write(tmp_path / "r", MODULE)
+        cli.check_module(runner, TOOLS, repo, "aws/m1", tmp_path / "w", REFERENCE)
     assert runner.tools() == ["conftest parse", "tofu show"]
 
 
@@ -341,9 +391,3 @@ def test_the_cache_is_refused_inside_the_repository(
         assert cli.main(args) == 1
         assert re.fullmatch(r"ERROR: --cache .* is inside .*", capsys.readouterr().out.strip())
     assert fake_check == [] and not inside.exists() and not (repo / "c").exists()
-
-
-def test_services_are_prefixes_of_the_reference() -> None:
-    assert all(re.fullmatch("[a-z0-9-]+", prefix) for prefix in cli.SERVICES)
-    assert tuple(sorted(set(cli.SERVICES))) == cli.SERVICES
-    assert reference.GLOBAL not in cli.SERVICES

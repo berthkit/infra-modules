@@ -141,3 +141,12 @@ def error_diagnostics(stdout: str) -> str:
         parts = (file.replace("\\", "/"), diagnostic.get("summary"), diagnostic.get("detail"))
         found.append(": ".join(" ".join(str(part).split()) for part in parts if part))
     return "; ".join(found)
+
+
+def plan_lines(stdout: str) -> list[tuple[str, object]]:
+    """(test file with /, test_plan) of each test_plan line of tofu test -json -verbose."""
+    return [
+        (str(message.get("@testfile")).replace("\\", "/"), message.get("test_plan"))
+        for message in _messages(stdout)
+        if message.get("type") == "test_plan"
+    ]

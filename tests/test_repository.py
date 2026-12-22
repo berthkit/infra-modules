@@ -63,6 +63,8 @@ def test_the_tflint_ruleset_is_the_version_of_the_lock() -> None:
 
 def test_the_provider_lock_is_exact_and_from_the_registry() -> None:
     text = PROVIDERS_LOCK.read_text(encoding="utf-8")
+    # The reviewed list (W15 of Z1.4.1c): a provider with AWS policies under another prefix
+    # (awscc) joins only with its types in iam.POLICY_ATTRIBUTES and code that reads them.
     assert re.findall(r'^provider "(.+)" \{', text, re.MULTILINE) == [
         "registry.opentofu.org/hashicorp/aws"
     ]
