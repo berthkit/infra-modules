@@ -5,6 +5,7 @@ which only reads (CONTRIBUTING.md)."""
 import ast
 import hashlib
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,14 @@ VERIFY = (
     ' --signer-workflow "$SIGNER_WORKFLOW" --predicate-type https://slsa.dev/provenance/v1'
     ' --deny-self-hosted-runners "$@"'
 )
+# Before a new entry: check that the action does not save or upload files of the run.
 ACTIONS = {"actions/checkout", "astral-sh/setup-uv", "actions/attest"}
+# Actions that keep or publish files of a run; the cache of modcheck holds data of AWS,
+# which never leaves the run. setup-uv is not here, yet in ci.yml it saves the cache of uv,
+# $RUNNER_TEMP/setup-uv-cache: a sibling of the cache of modcheck, never the same directory.
+STORES = ("actions/cache", "actions/upload-artifact", "actions/upload-pages-artifact")
+# No cache-local-path or another input that saves a directory of the run.
+UV_WITH = {"version", "checksum", "python-version", "enable-cache"}
 WRITE = {
     "contents": "read",
     "packages": "write",
@@ -70,7 +78,35 @@ VERIFY_STEPS = [
 # The keys of a step; if: would turn a check off, env: would change a value of the job.
 STEP_KEYS = {"name", "run", "uses", "with", "env"}
 STEP_IF = {("ci.yml", "test", "core.autocrlf=true (.gitattributes keeps the checkout LF)")}
-STEP_ENV = {"GH_TOKEN", "NEEDS", "GITLEAKS_VERSION", "GITLEAKS_SHA256"}
+STEP_ENV = {
+    "ci.yml": {"NEEDS", "GITLEAKS_VERSION", "GITLEAKS_SHA256"},
+    "macos-weekly.yml": set(),
+    "release.yml": {"GH_TOKEN"},
+    "verify.yml": {"GH_TOKEN"},
+}
+# The keys of the jobs; the values of if: of ci-ok and publish have their own tests.
+JOB_KEYS = {"name", "runs-on", "timeout-minutes", "env", "steps"}
+JOBS = {
+    ("ci.yml", "lint"): JOB_KEYS,
+    ("ci.yml", "test"): JOB_KEYS | {"strategy"},
+    ("ci.yml", "ci-ok"): (JOB_KEYS - {"env"}) | {"if", "needs"},
+    ("macos-weekly.yml", "test-macos"): JOB_KEYS,
+    ("release.yml", "publish"): JOB_KEYS | {"if", "environment", "permissions"},
+    ("verify.yml", "verify"): JOB_KEYS,
+}
+# The names under $RUNNER_TEMP in the jobs that run modcheck prepare. The bare directory
+# holds the cache, so no command there gets it (lint has no cache and unpacks gitleaks).
+TEMP_NAMES = {
+    ("ci.yml", "test"): {"bin", "cache"},
+    ("macos-weekly.yml", "test-macos"): {"bin", "cache"},
+    ("release.yml", "publish"): {"bin", "cache", "release", "package-tree", "layout"}
+    | {"oras.tar.gz", "oras", "existing.out", "existing.err", "manifest.json"}
+    | {"other-ref.txt", "other-commit.txt"},
+}
+# .. as a part of a path, not the range of git log a..b.
+UP = re.compile(r"\.\./|/\.\.|(?<![\w.})])\.\.(?![\w.])")
+# The lines with runner.temp, however an expression spells it.
+RUNNER = re.compile(r".*runner\s*(?:\[|\.\s*(?:temp|\*)).*", re.IGNORECASE)
 # sha256 of the run: blocks of publish and verify, joined by NUL (Z1.4.1b, review S11): an
 # edit of any line of them changes this value in the same diff, for a person to read.
 RUN_SHA256 = {
@@ -96,6 +132,9 @@ CHECKS = {
         'if [ "$(git rev-parse --verify "refs/tags/$GIT_TAG^{commit}")" != "$GITHUB_SHA" ]; then',
         'if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then',
         'if [ "$(git cat-file -t "$GITHUB_SHA:$MODULE")" != "tree" ]; then',
+    ],
+    ("release.yml", "publish", "the tools and the provider mirror"): [
+        'uv run --locked modcheck prepare --bin-dir "$RUNNER_TEMP/bin" --cache "$RUNNER_TEMP/cache"'
     ],
     ("release.yml", "publish", "the package is the tree of the commit"): [
         'python3 -I .github/scripts/package_check.py "$RUNNER_TEMP/package-tree" "$GITHUB_SHA"'
@@ -144,6 +183,27 @@ CHECKS = {
         'test -f ".terraform/modules/package/$MODULE/versions.tf"'
     ],
 }
+# Every line of run: that names the cache of modcheck or its tflint plugins, in order.
+CACHE = re.compile("cache|TFLINT_PLUGIN_DIR", re.IGNORECASE)
+PATHS = 'export PATH="$RUNNER_TEMP/bin:$PATH" TFLINT_PLUGIN_DIR="$RUNNER_TEMP/cache/tflint-plugins"'
+TEST_LINES = [
+    'echo "INFRA_CACHE=$RUNNER_TEMP/cache" >> "$GITHUB_ENV"',
+    'echo "TFLINT_PLUGIN_DIR=$RUNNER_TEMP/cache/tflint-plugins" >> "$GITHUB_ENV"',
+    'uv run --locked modcheck prepare --bin-dir "$INFRA_BIN" --cache "$INFRA_CACHE"',
+    'uv run --locked modcheck check --bin-dir "$INFRA_BIN" --cache "$INFRA_CACHE"',
+    "uv run --locked pytest -q -rs -m tools --require-tools"
+    ' "--bin-dir=$INFRA_BIN" "--cache=$INFRA_CACHE"',
+]
+CACHE_LINES = {
+    ("ci.yml", "test"): TEST_LINES,
+    ("macos-weekly.yml", "test-macos"): TEST_LINES,
+    ("release.yml", "publish"): [
+        PATHS,
+        *CHECKS["release.yml", "publish", "the tools and the provider mirror"],
+        *CHECKS["release.yml", "publish", "modcheck on the package"],
+    ],
+    ("verify.yml", "verify"): [PATHS],
+}
 
 
 def load(name: str) -> dict[str, Any]:
@@ -190,6 +250,52 @@ def test_actions_are_pinned_by_commit_and_from_the_allow_list() -> None:
         if "uses" in step:
             action, _, ref = step["uses"].partition("@")
             assert action in ACTIONS and re.fullmatch("[0-9a-f]{40}", ref), (name, job)
+
+
+def test_no_cache_or_artifact_action_is_used() -> None:
+    used = {step["uses"].lower() for _, _, step in all_steps() if "uses" in step}
+    assert not [action for action in used | ACTIONS if action.startswith(STORES)]
+
+
+def test_nothing_moves_the_cache_that_setup_uv_saves() -> None:
+    # setup-uv takes the directory it saves from these too, not only from its inputs.
+    for path in WORKFLOWS.glob("*.yml"):
+        assert "UV_CACHE_DIR" not in path.read_text(encoding="utf-8").upper(), path.name
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "cache-dir" not in project["tool"]["uv"]
+    found = [path.relative_to(ROOT) for path in ROOT.rglob("uv.toml")]
+    assert not [path for path in found if not path.parts[0].startswith(".venv")]
+
+
+def test_only_the_listed_lines_name_the_cache_of_modcheck() -> None:
+    found: dict[tuple[str, str], list[str]] = {}
+    for name, job, step in all_steps():
+        lines = [line.strip() for line in step.get("run", "").splitlines()]
+        if named := [line for line in lines if CACHE.search(line)]:
+            found.setdefault((name, job), []).extend(named)
+    for key in sorted(found.keys() | CACHE_LINES.keys()):
+        lines, listed = found.get(key, []), CACHE_LINES.get(key, [])
+        assert lines == listed, (key, "not in both", sorted(set(lines) ^ set(listed)))
+
+
+def test_jobs_with_the_cache_use_only_listed_names_under_the_runner_temp() -> None:
+    runs = {
+        (path.name, job): "\n".join(step.get("run", "") for step in body["steps"])
+        for path in WORKFLOWS.glob("*.yml")
+        for job, body in load(path.name)["jobs"].items()
+    }
+    assert {key for key, run in runs.items() if "modcheck prepare" in run} == set(TEMP_NAMES)
+    for key, names in TEMP_NAMES.items():
+        found: set[str] = set()
+        for line in runs[key].splitlines():
+            named = re.findall(r"\$RUNNER_TEMP/([\w.-]+)", line)
+            assert len(named) == line.count("RUNNER_TEMP"), (key, "bare or another form", line)
+            assert set(named) <= names, (key, "a name not in TEMP_NAMES", line)
+            assert not UP.search(line), (key, ".. can reach the bare directory", line)
+            found.update(named)
+        assert found == names, key
+    for path in WORKFLOWS.glob("*.yml"):
+        assert not RUNNER.findall(path.read_text(encoding="utf-8")), path.name
 
 
 def test_no_trigger_runs_code_of_a_fork_with_secrets() -> None:
@@ -253,6 +359,11 @@ def test_every_setup_uv_checks_the_sum_of_uv() -> None:
     for name, job, step in found:
         assert step["with"]["version"] == "0.13.7", (name, job)
         assert step["with"]["checksum"] == "${{ env.INFRA_UV_SHA256 }}", (name, job)
+        assert set(step["with"]) <= UV_WITH, (name, job)
+        if name == "ci.yml":  # no key: the default saves the cache of uv, on purpose
+            assert "enable-cache" not in step["with"], (name, job)
+        else:
+            assert step["with"].get("enable-cache") is False, (name, job)
         body = load(name)["jobs"][job]
         rows = body.get("strategy", {}).get("matrix", {}).get("include", [])
         sums = [row["uv_sha256"] for row in rows] or [body["env"]["INFRA_UV_SHA256"]]
@@ -352,9 +463,13 @@ def test_macos_runs_weekly_and_by_hand_outside_ci() -> None:
 
 
 def test_macos_runs_the_same_steps_as_ci() -> None:
-    # Only the Windows step of ci.yml is left out: a change of one file needs the other.
+    # Only the Windows step of ci.yml is left out, and only enable-cache of setup-uv differs
+    # (this workflow saves no cache): any other change of one file needs the other.
     shared = [step for step in steps("ci.yml", "test") if "if" not in step]
     assert len(shared) == len(steps("ci.yml", "test")) - 1
+    (setup_uv,) = [step for step in shared if step.get("uses", "").startswith("astral-sh/")]
+    assert "enable-cache" not in setup_uv["with"]
+    setup_uv["with"]["enable-cache"] = False
     assert steps("macos-weekly.yml", "test-macos") == shared
     assert load("macos-weekly.yml")["env"] == load("ci.yml")["env"]
 
@@ -407,12 +522,23 @@ def test_release_and_verify_run_their_steps_in_this_order() -> None:
     assert [label(step) for step in steps("verify.yml", "verify")] == VERIFY_STEPS
 
 
+def test_the_jobs_are_the_listed_ones_and_have_only_the_listed_keys() -> None:
+    found = {
+        (path.name, job): set(body)
+        for path in WORKFLOWS.glob("*.yml")
+        for job, body in load(path.name)["jobs"].items()
+    }
+    assert found.keys() == JOBS.keys()
+    for key, keys in found.items():
+        assert keys == JOBS[key], (key, "not in both", sorted(keys ^ JOBS[key]))
+
+
 def test_no_step_has_a_condition_or_overrides_the_env_of_its_job() -> None:
     for name, job, step in all_steps():
         where = (name, job, label(step))
         allowed = STEP_KEYS | ({"if"} if where in STEP_IF else set())
         assert set(step) <= allowed, where
-        assert set(step.get("env", {})) <= STEP_ENV, where
+        assert set(step.get("env", {})) <= STEP_ENV[name], where
         token = step.get("env", {}).get("GH_TOKEN")
         assert token in (None, "${{ github.token }}"), where
     for where in STEP_IF:
