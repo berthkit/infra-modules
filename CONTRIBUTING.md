@@ -7,7 +7,7 @@ The rest of this page is for maintainers. Code, comments, messages, commits and 
 ## Changes
 
 - Every change goes through a branch and a pull request to `main`. Nobody pushes to `main` directly.
-- Run the checks of [README.md](README.md#development) with `--locked`; CI runs the same on Linux, Windows and macOS on arm64, and the tool tests with `--require-tools`, so a skipped tool test fails the run.
+- Run the checks of [README.md](README.md#development) with `--locked`; CI runs the same on Linux and Windows (macOS on arm64 runs weekly and by hand in `macos-weekly.yml`, outside `ci-ok`; a red run is fixed before the next merge), and the tool tests with `--require-tools`, so a skipped tool test fails the run.
 - Files have LF line endings. Never commit secrets, state or plan files.
 
 ## Merging
