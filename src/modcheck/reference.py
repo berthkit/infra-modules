@@ -15,6 +15,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -55,7 +56,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def opener() -> urllib.request.OpenerDirector:
     """HTTPS with the default certificate checks, no redirect, no file:, ftp:, data: or
     http:. Unlike build_opener, the director adds nothing: ProxyHandler({}) has no open
-    method and stays out, so no proxy of the environment is used."""
+    method and stays out, so no proxy of the environment is used. The trusted certificates
+    are those of the system and of SSL_CERT_FILE and SSL_CERT_DIR (Z1.4.1c, F-2)."""
     director = urllib.request.OpenerDirector()
     for handler in (
         urllib.request.ProxyHandler({}),
@@ -111,8 +113,9 @@ def _parse(name: str, data: bytes) -> tuple[list[str], list[str]]:
 
 
 def _read(open_url: Open, url: str, clock: Callable[[], float]) -> tuple[bytes, Message]:
-    """The deadline starts with the request. The status line and each header line have only
-    READ_SECONDS for each read; the timeout-minutes of the job bounds them (Z1.4.1c, S-A2)."""
+    """The deadline starts with the request. The name lookup (no limit), the connection, the
+    TLS handshake, the status line and each header line have only READ_SECONDS for each read
+    of the socket; the timeout-minutes of the job bounds them (Z1.4.1c, S-A2, F-3)."""
     deadline = clock() + MAX_SECONDS
     try:
         with open_url(url, READ_SECONDS) as response:
@@ -150,6 +153,16 @@ def _folder(cache: Path) -> Path:
     if _linked(folder) or folder.resolve() != cache.resolve() / DIRECTORY:
         raise ToolError(f"{folder} is a link; remove it and {RERUN}")
     return folder
+
+
+def _small(path: Path) -> bytes:
+    """A regular file of MAX_BYTES at most, not through a link: no FIFO, device or giant (F-5)."""
+    info = path.lstat()
+    if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_BYTES:
+        with path.open("rb") as file:
+            if len(data := file.read(MAX_BYTES + 1)) <= MAX_BYTES:
+                return data
+    raise ToolError(f"{DIRECTORY}/{path.name} is not a file of at most {MAX_BYTES} bytes; {RERUN}")
 
 
 def _write(path: Path, data: bytes) -> None:
@@ -235,8 +248,8 @@ def load(cache: Path, services: Sequence[str]) -> Reference:
     actions, keys, sources = {}, {}, []
     for name in (*services, GLOBAL):
         try:
-            data = (folder / f"{name}.json").read_bytes()
-            meta = loads((folder / f"{name}.meta.json").read_bytes())
+            data = _small(folder / f"{name}.json")
+            meta = loads(_small(folder / f"{name}.meta.json"))
         except OSError as exc:
             raise ToolError(f"{DIRECTORY}/{name}.json: {type(exc).__name__}; {RERUN}") from exc
         except ValueError, UnicodeError:
@@ -262,7 +275,10 @@ def load(cache: Path, services: Sequence[str]) -> Reference:
 
 
 def outside(cache: Path, *trees: Path) -> None:
-    """The cache is never inside the repository or a checked tree (ADR-041, change p. 1)."""
+    """The cache is never inside the repository or a checked tree (ADR-041, change p. 1), nor
+    a tree inside the folder where prepare writes and cleans (Z1.4.1c, F-1)."""
     for tree in trees:
         if cache.resolve().is_relative_to(tree.resolve()):
             raise ToolError(f"--cache {cache} is inside {tree}; use a directory outside it")
+        if tree.resolve().is_relative_to(cache.resolve() / DIRECTORY):
+            raise ToolError(f"{tree} is inside {cache / DIRECTORY}; use another --cache")
