@@ -8,15 +8,18 @@ tmp_path and the closed port.
 """
 
 import json
+import re
 import shutil
 import sys
 from collections.abc import Sequence
+from fnmatch import fnmatch
 from pathlib import Path
 
 import pytest
 
 from conftest import write
-from modcheck import agent, cli
+from modcheck import agent, cli, reference
+from modcheck.iam import SERVICES
 from modcheck.isolation import Isolation, Result
 from modcheck.tools import ROOT
 from test_functions import NAMES
@@ -66,6 +69,49 @@ def test_the_valid_bucket_fixture_passes(
 ) -> None:
     assert run(tool_dirs, "--repo", str(ROOT / "tests" / "fixtures"), "aws/valid-bucket") == 0
     assert capsys.readouterr().out.count(" exit 0") == 7
+
+
+def test_an_action_outside_the_reference_fails_both_ways(
+    tool_dirs: tuple[Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The criterion of Z1.4.1c: aws/s3-bucket passes with its policy of the provider unknown
+    # (WA1); a copy with a wrong action in its Deny fails in the code and in the plan (WA5);
+    # a copy without its real test file fails, as its document is never planned.
+    repo = tmp_path / "repo"
+    for name in ("s3-bucket", "bad", "unplanned"):
+        shutil.copytree(ROOT / "aws/s3-bucket", repo / "aws" / name)
+    for path in (repo / "aws/bad/main.tf", repo / "aws/bad/tests/policy.tftest.hcl"):
+        text = path.read_text(encoding="utf-8")
+        assert '"s3:*"' in text
+        path.write_text(
+            text.replace('"s3:*"', '"s3:DeleteBucketPolicys"'), encoding="utf-8", newline="\n"
+        )
+    (repo / "aws/unplanned/tests/policy.tftest.hcl").unlink()
+    assert run(tool_dirs, "--repo", str(repo)) == 2
+    out = capsys.readouterr().out
+    assert "STEP aws/s3-bucket: iam 1 documents checked, 1 policy documents in code" in out
+    assert not re.search("^MODULE-.* aws/s3-bucket", out, re.MULTILINE)
+    wrong = "action s3:DeleteBucketPolicys is not in the service reference"
+    assert f"MODULE-IAM-001 aws/bad/main.tf: data.aws_iam_policy_document.tls_only: {wrong}" in out
+    plan = "aws/bad/tests/policy.tftest.hcl: aws_s3_bucket_policy.this policy"
+    assert f"MODULE-IAM-001 {plan}: {wrong}" in out
+    assert "MODULE-IAM-002 aws/unplanned: " in out
+
+
+def test_no_file_of_the_repository_lists_names_of_the_reference(
+    tool_dirs: tuple[Path, Path],
+) -> None:
+    actions = reference.load(tool_dirs[1], SERVICES).actions  # W12: no extract of the data
+    lines = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    skip = [".git", *(line.removesuffix("/") for line in lines if line.endswith("/"))]
+    for path in ROOT.rglob("*"):
+        parts = path.relative_to(ROOT).parts
+        if path.is_file() and not any(fnmatch(part, s) for part in parts for s in skip):
+            assert path.stat().st_size <= 5 * 2**20, f"{path} is larger than 5 MiB"
+            words = set(
+                re.findall("[a-z0-9]+", path.read_bytes().decode("utf-8", "replace").lower())
+            )
+            assert all(len(words & names) < 20 for names in actions.values()), path
 
 
 def test_an_unpacked_package_without_git_passes(
