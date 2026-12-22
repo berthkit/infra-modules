@@ -1,5 +1,6 @@
-"""The contract of the three workflows: ci.yml with its ci-ok gate, release.yml, the only
-place that can write a package, and verify.yml, which only reads (CONTRIBUTING.md)."""
+"""The contract of the four workflows: ci.yml with its ci-ok gate, macos-weekly.yml with the
+same tests on macOS, release.yml, the only place that can write a package, and verify.yml,
+which only reads (CONTRIBUTING.md)."""
 
 import ast
 import hashlib
@@ -174,10 +175,11 @@ def all_steps() -> list[tuple[str, str, dict[str, Any]]]:
     ]
 
 
-def test_the_workflows_are_these_three() -> None:
+def test_the_workflows_are_these_four() -> None:
     # release.yml is part of every attestation (--signer-workflow): never rename it.
     assert sorted(path.name for path in WORKFLOWS.iterdir()) == [
         "ci.yml",
+        "macos-weekly.yml",
         "release.yml",
         "verify.yml",
     ]
@@ -191,9 +193,10 @@ def test_actions_are_pinned_by_commit_and_from_the_allow_list() -> None:
 
 
 def test_no_trigger_runs_code_of_a_fork_with_secrets() -> None:
-    triggers = {name: set(load(name)["on"]) for name in ("ci.yml", "release.yml", "verify.yml")}
+    triggers = {path.name: set(load(path.name)["on"]) for path in WORKFLOWS.glob("*.yml")}
     assert triggers == {
         "ci.yml": {"pull_request", "workflow_dispatch"},
+        "macos-weekly.yml": {"schedule", "workflow_dispatch"},
         "release.yml": {"push"},
         "verify.yml": {"workflow_dispatch"},
     }
@@ -204,7 +207,7 @@ def test_no_trigger_runs_code_of_a_fork_with_secrets() -> None:
 
 def test_every_checkout_drops_its_credentials() -> None:
     checkouts = [s for _, _, s in all_steps() if s.get("uses", "").startswith("actions/checkout@")]
-    assert len(checkouts) == 5  # lint, test, ci-ok, publish, verify
+    assert len(checkouts) == 6  # lint, test, ci-ok, macOS, publish, verify
     assert all(step["with"]["persist-credentials"] is False for step in checkouts)
 
 
@@ -246,7 +249,7 @@ def test_each_check_is_a_whole_line(name: str, job: str, step: str) -> None:
 
 def test_every_setup_uv_checks_the_sum_of_uv() -> None:
     found = [(n, j, s) for n, j, s in all_steps() if s.get("uses", "").startswith("astral-sh/")]
-    assert len(found) == 4  # lint, test, publish, verify
+    assert len(found) == 5  # lint, test, macOS, publish, verify
     for name, job, step in found:
         assert step["with"]["version"] == "0.13.7", (name, job)
         assert step["with"]["checksum"] == "${{ env.INFRA_UV_SHA256 }}", (name, job)
@@ -264,9 +267,8 @@ def test_the_token_never_reaches_a_command_line() -> None:
 
 
 def test_only_publish_can_write() -> None:
-    assert (
-        load("ci.yml")["permissions"] == load("verify.yml")["permissions"] == {"contents": "read"}
-    )
+    for name in ("ci.yml", "macos-weekly.yml", "verify.yml"):
+        assert load(name)["permissions"] == {"contents": "read"}, name
     assert load("release.yml")["permissions"] == {}
     for path in WORKFLOWS.glob("*.yml"):
         for job, body in load(path.name)["jobs"].items():
@@ -325,13 +327,36 @@ def test_lint_runs_the_linters_zizmor_and_gitleaks_on_the_whole_history() -> Non
     assert "gitleaks catches an AWS and a Scaleway key (proof)" in lint
 
 
-def test_the_tests_and_modcheck_run_on_three_systems_without_skips() -> None:
-    test = load("ci.yml")["jobs"]["test"]
-    assert test["strategy"]["matrix"]["os"] == ["ubuntu-24.04", "windows-2025", "macos-26"]
+def test_the_tests_and_modcheck_run_on_linux_and_windows_without_skips() -> None:
+    matrix = load("ci.yml")["jobs"]["test"]["strategy"]["matrix"]
+    assert matrix["os"] == ["ubuntu-24.04", "windows-2025"]
+    assert [row["os"] for row in matrix["include"]] == matrix["os"]
     named = by_name("ci.yml", "test")
     assert named["modcheck check"]["run"].startswith("uv run --locked modcheck check ")
     assert "-m tools --require-tools" in named["tool tests"]["run"]
     assert list(named).index("unit tests") < list(named).index("infra tools install")
+
+
+# --- macos-weekly.yml ----------------------------------------------------------------------
+
+
+def test_macos_runs_weekly_and_by_hand_outside_ci() -> None:
+    # A missing macOS runner must not block a merge, so no job of ci.yml runs on macOS.
+    assert not any("macos" in str(job).lower() for job in load("ci.yml")["jobs"].values())
+    weekly = load("macos-weekly.yml")
+    assert weekly["on"] == {"schedule": [{"cron": "17 5 * * 1"}], "workflow_dispatch": None}
+    assert set(weekly["jobs"]) == {"test-macos"}
+    job = weekly["jobs"]["test-macos"]
+    assert job["runs-on"] == "macos-26" and "if" not in job
+    assert job["env"]["INFRA_UV_ARCHIVE"] == "uv-aarch64-apple-darwin.tar.gz"
+
+
+def test_macos_runs_the_same_steps_as_ci() -> None:
+    # Only the Windows step of ci.yml is left out: a change of one file needs the other.
+    shared = [step for step in steps("ci.yml", "test") if "if" not in step]
+    assert len(shared) == len(steps("ci.yml", "test")) - 1
+    assert steps("macos-weekly.yml", "test-macos") == shared
+    assert load("macos-weekly.yml")["env"] == load("ci.yml")["env"]
 
 
 @pytest.mark.parametrize("script", SCRIPTS, ids=lambda path: path.name)

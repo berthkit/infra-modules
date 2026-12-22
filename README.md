@@ -7,8 +7,9 @@ OpenTofu modules for berthkit, and `modcheck`, the offline checks every module p
 - `docs/conventions.md` — the rules every module follows.
 - `evals/` — eval scenarios of the modules, as data; they move to berthkit with its harness.
 - `src/modcheck/`, `tests/` — the checks and their tests.
-- `.github/workflows/` — CI (`ci.yml`), the release of a module (`release.yml`) and the check
-  of a published package (`verify.yml`); see [CONTRIBUTING.md](CONTRIBUTING.md).
+- `.github/workflows/` — CI (`ci.yml`), the weekly macOS tests (`macos-weekly.yml`), the
+  release of a module (`release.yml`) and the check of a published package (`verify.yml`);
+  see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Status
 
