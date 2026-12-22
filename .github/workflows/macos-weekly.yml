@@ -1,0 +1,68 @@
+# The test job of ci.yml on macOS on arm64: every Monday and by hand. It is outside ci.yml and
+# ci-ok, because GitHub did not always assign a macOS runner and that blocked merges. A red
+# run is fixed before the next merge (CONTRIBUTING.md).
+# Actions are pinned by commit SHA; no secrets, no id-token, no cloud access.
+name: macos-weekly
+
+on:
+  schedule:
+    - cron: "17 5 * * 1" # Monday 05:17 UTC, on main; not on the hour, when GitHub is busy
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-weekly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The same CPython builds (python-build-standalone) on every runner, not e.g. Homebrew.
+  UV_PYTHON_PREFERENCE: only-managed
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test-macos:
+    name: test (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 45
+    # The uv archive setup-uv downloads on this runner and its sha256 from the release's
+    # sha256.sum (uv 0.13.7, the values of ci.yml of berthkit, read 2026-12-21).
+    env:
+      INFRA_UV_ARCHIVE: uv-aarch64-apple-darwin.tar.gz
+      INFRA_UV_SHA256: "81b811b57e4624df7ed3aac148e0359100d9962f3d9dce00aec533dc2e086731"
+    steps:
+      # The steps of the test job of ci.yml, without its Windows step (test_workflow.py).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          checksum: ${{ env.INFRA_UV_SHA256 }}
+          python-version: "3.14"
+      - run: uv sync --locked
+      - name: unit tests
+        run: uv run --locked pytest -q -rs
+      # A clean host: the tools from the lock of berthkit, the provider mirror, then every
+      # module and the tool tests. After the unit tests, so they never see the tools.
+      - name: the tool directories
+        run: |
+          echo "INFRA_BIN=$RUNNER_TEMP/bin" >> "$GITHUB_ENV"
+          echo "INFRA_CACHE=$RUNNER_TEMP/cache" >> "$GITHUB_ENV"
+          echo "TFLINT_PLUGIN_DIR=$RUNNER_TEMP/cache/tflint-plugins" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: infra tools install
+        run: uv run --locked infra --json tools install --bin-dir "$INFRA_BIN"
+      - name: modcheck prepare
+        run: uv run --locked modcheck prepare --bin-dir "$INFRA_BIN" --cache "$INFRA_CACHE"
+      - name: modcheck check
+        run: uv run --locked modcheck check --bin-dir "$INFRA_BIN" --cache "$INFRA_CACHE"
+      # --require-tools: a skipped tool test fails the run instead of passing quietly.
+      - name: tool tests
+        run: >-
+          uv run --locked pytest -q -rs -m tools --require-tools
+          "--bin-dir=$INFRA_BIN" "--cache=$INFRA_CACHE"

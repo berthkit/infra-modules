@@ -1,5 +1,5 @@
 # CI for infra-modules: lint, then the unit tests and modcheck with the pinned tools on
-# Linux, Windows and macOS on arm64.
+# Linux and Windows. macOS on arm64 runs weekly and by hand (macos-weekly.yml).
 # No push trigger: a PR run already tests the merge commit, and a PR is merged only when
 # it is not behind main (CONTRIBUTING.md). Run it by hand on main.
 # ci-ok is the one required check: it fails unless every other job passed.
@@ -104,9 +104,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS on arm64 in every PR; if it starts to cost, it moves to
-        # workflow_dispatch and a weekly run.
-        os: [ubuntu-24.04, windows-2025, macos-26]
+        # No macOS here: GitHub did not always assign a runner, and that blocked ci-ok. The
+        # same steps run on it in macos-weekly.yml; keep both files equal (test_workflow.py).
+        os: [ubuntu-24.04, windows-2025]
         # The uv archive setup-uv downloads on each runner and its sha256 from the release's
         # sha256.sum (uv 0.13.7, the values of ci.yml of berthkit, read 2026-12-21).
         include:
@@ -116,9 +116,6 @@ jobs:
           - os: windows-2025
             uv_archive: uv-x86_64-pc-windows-msvc.zip
             uv_sha256: "0cdc5b38fe5a8168ed6a25814f5ba43c21d313dd3187314fccb37b7cec46e021"
-          - os: macos-26
-            uv_archive: uv-aarch64-apple-darwin.tar.gz
-            uv_sha256: "81b811b57e4624df7ed3aac148e0359100d9962f3d9dce00aec533dc2e086731"
     env:
       INFRA_UV_ARCHIVE: ${{ matrix.uv_archive }}
       INFRA_UV_SHA256: ${{ matrix.uv_sha256 }}
