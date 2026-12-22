@@ -35,7 +35,8 @@ jobs:
       INFRA_UV_ARCHIVE: uv-aarch64-apple-darwin.tar.gz
       INFRA_UV_SHA256: "81b811b57e4624df7ed3aac148e0359100d9962f3d9dce00aec533dc2e086731"
     steps:
-      # The steps of the test job of ci.yml, without its Windows step (test_workflow.py).
+      # The steps of the test job of ci.yml, without its Windows step and without the saved
+      # cache of uv (test_workflow.py).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -44,6 +45,7 @@ jobs:
           version: "0.13.7"
           checksum: ${{ env.INFRA_UV_SHA256 }}
           python-version: "3.14"
+          enable-cache: false
       - run: uv sync --locked
       - name: unit tests
         run: uv run --locked pytest -q -rs

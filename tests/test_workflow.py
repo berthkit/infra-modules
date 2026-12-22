@@ -80,6 +80,7 @@ STEP_KEYS = {"name", "run", "uses", "with", "env"}
 STEP_IF = {("ci.yml", "test", "core.autocrlf=true (.gitattributes keeps the checkout LF)")}
 STEP_ENV = {
     "ci.yml": {"NEEDS", "GITLEAKS_VERSION", "GITLEAKS_SHA256"},
+    "macos-weekly.yml": set(),
     "release.yml": {"GH_TOKEN"},
     "verify.yml": {"GH_TOKEN"},
 }
@@ -89,6 +90,7 @@ JOBS = {
     ("ci.yml", "lint"): JOB_KEYS,
     ("ci.yml", "test"): JOB_KEYS | {"strategy"},
     ("ci.yml", "ci-ok"): (JOB_KEYS - {"env"}) | {"if", "needs"},
+    ("macos-weekly.yml", "test-macos"): JOB_KEYS,
     ("release.yml", "publish"): JOB_KEYS | {"if", "environment", "permissions"},
     ("verify.yml", "verify"): JOB_KEYS,
 }
@@ -96,6 +98,7 @@ JOBS = {
 # holds the cache, so no command there gets it (lint has no cache and unpacks gitleaks).
 TEMP_NAMES = {
     ("ci.yml", "test"): {"bin", "cache"},
+    ("macos-weekly.yml", "test-macos"): {"bin", "cache"},
     ("release.yml", "publish"): {"bin", "cache", "release", "package-tree", "layout"}
     | {"oras.tar.gz", "oras", "existing.out", "existing.err", "manifest.json"}
     | {"other-ref.txt", "other-commit.txt"},
@@ -183,15 +186,17 @@ CHECKS = {
 # Every line of run: that names the cache of modcheck or its tflint plugins, in order.
 CACHE = re.compile("cache|TFLINT_PLUGIN_DIR", re.IGNORECASE)
 PATHS = 'export PATH="$RUNNER_TEMP/bin:$PATH" TFLINT_PLUGIN_DIR="$RUNNER_TEMP/cache/tflint-plugins"'
+TEST_LINES = [
+    'echo "INFRA_CACHE=$RUNNER_TEMP/cache" >> "$GITHUB_ENV"',
+    'echo "TFLINT_PLUGIN_DIR=$RUNNER_TEMP/cache/tflint-plugins" >> "$GITHUB_ENV"',
+    'uv run --locked modcheck prepare --bin-dir "$INFRA_BIN" --cache "$INFRA_CACHE"',
+    'uv run --locked modcheck check --bin-dir "$INFRA_BIN" --cache "$INFRA_CACHE"',
+    "uv run --locked pytest -q -rs -m tools --require-tools"
+    ' "--bin-dir=$INFRA_BIN" "--cache=$INFRA_CACHE"',
+]
 CACHE_LINES = {
-    ("ci.yml", "test"): [
-        'echo "INFRA_CACHE=$RUNNER_TEMP/cache" >> "$GITHUB_ENV"',
-        'echo "TFLINT_PLUGIN_DIR=$RUNNER_TEMP/cache/tflint-plugins" >> "$GITHUB_ENV"',
-        'uv run --locked modcheck prepare --bin-dir "$INFRA_BIN" --cache "$INFRA_CACHE"',
-        'uv run --locked modcheck check --bin-dir "$INFRA_BIN" --cache "$INFRA_CACHE"',
-        "uv run --locked pytest -q -rs -m tools --require-tools"
-        ' "--bin-dir=$INFRA_BIN" "--cache=$INFRA_CACHE"',
-    ],
+    ("ci.yml", "test"): TEST_LINES,
+    ("macos-weekly.yml", "test-macos"): TEST_LINES,
     ("release.yml", "publish"): [
         PATHS,
         *CHECKS["release.yml", "publish", "the tools and the provider mirror"],
@@ -458,9 +463,13 @@ def test_macos_runs_weekly_and_by_hand_outside_ci() -> None:
 
 
 def test_macos_runs_the_same_steps_as_ci() -> None:
-    # Only the Windows step of ci.yml is left out: a change of one file needs the other.
+    # Only the Windows step of ci.yml is left out, and only enable-cache of setup-uv differs
+    # (this workflow saves no cache): any other change of one file needs the other.
     shared = [step for step in steps("ci.yml", "test") if "if" not in step]
     assert len(shared) == len(steps("ci.yml", "test")) - 1
+    (setup_uv,) = [step for step in shared if step.get("uses", "").startswith("astral-sh/")]
+    assert "enable-cache" not in setup_uv["with"]
+    setup_uv["with"]["enable-cache"] = False
     assert steps("macos-weekly.yml", "test-macos") == shared
     assert load("macos-weekly.yml")["env"] == load("ci.yml")["env"]
 
@@ -515,9 +524,9 @@ def test_release_and_verify_run_their_steps_in_this_order() -> None:
 
 def test_the_jobs_are_the_listed_ones_and_have_only_the_listed_keys() -> None:
     found = {
-        (name, job): set(body)
-        for name in ("ci.yml", "release.yml", "verify.yml")
-        for job, body in load(name)["jobs"].items()
+        (path.name, job): set(body)
+        for path in WORKFLOWS.glob("*.yml")
+        for job, body in load(path.name)["jobs"].items()
     }
     assert found.keys() == JOBS.keys()
     for key, keys in found.items():
