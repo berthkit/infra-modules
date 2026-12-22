@@ -33,6 +33,7 @@ BAD_ACTIONS = [
     "fakesvc:DoThing\n",
     "other:DoThing",
     "fakesvc:" + "x" * 129,
+    "fakesvc:Do" + "*" * 127,  # DoThing without the limit of 128
     "",
     5,
 ]
@@ -50,9 +51,10 @@ def test_forty_stars_take_no_time() -> None:
 
 
 GOOD_KEYS = ["aws:SecureTransport", "AWS:securetransport", "aws:RequestTag/env", "fakesvc:Mode"]
-GOOD_KEYS += ["fakesvc:Tag/a", "fakesvc:Obj/k-1"]
+GOOD_KEYS += ["fakesvc:Tag/a", "fakesvc:Obj/k-1", "fakesvc:Tag/" + "x" * 124]
 BAD_KEYS = ["aws:RequestTag/", "aws:Nope", "fakesvc:Nope", "fakesvc:Tag", "Mode", "other:Mode"]
 BAD_KEYS += ["fa\u212aesvc:Mode", "fakesvc:Mode\n", "global-condition-keys:aws:SecureTransport"]
+BAD_KEYS += ["fakesvc:Tag/" + "x" * 125]  # a template value beyond the limit of 128
 
 
 @pytest.mark.parametrize("key", GOOD_KEYS + BAD_KEYS)
@@ -94,6 +96,8 @@ DENY = {"Effect": "Deny", "Action": "fakesvc:*", "Resource": "*"}
         (doc({k: v for k, v in DENY.items() if k != "Action"} | {"NotAction": "fakesvc:Do*"}), 0),
         (doc({"Effect": "Allow", "NotAction": "fakesvc:Do*", "Resource": "*"}), 1),
         (doc(DENY | {"Condition": {"Bool": {"aws:Nope": "false", "fakesvc:x": "y"}}}), 2),
+        (doc(DENY, DENY | {"Action": "fakesvc:Nope"}), 1),  # every statement (S-B1)
+        (doc(DENY | {"Condition": {"Bool": {}, "StringLike": {"aws:Nope": "x"}}}), 1),
         (doc(), None),  # the document of a mock (WA2)
         (doc(DENY | {"Actions": "fakesvc:*"}), None),
         (doc({k.lower(): v for k, v in DENY.items()}), None),
@@ -139,6 +143,11 @@ PRINCIPALS = {"principals": [{"content": [{"type": "*", "identifiers": ["*"]}]}]
         (document(STATIC | {"actions": ["fakesvc:DoThing\n"]}), ["001"]),  # a heredoc
         (document({"not_actions": ["fakesvc:Do*"]}), ["001"]),  # Allow by default
         (document(STATIC | {"condition": [CONDITION | {"variable": "aws:Nope"}]}), ["001"]),
+        (document(STATIC, STATIC | {"actions": ["fakesvc:N"]}), ["001"]),  # every one (S-B1)
+        (document(STATIC | {"condition": [CONDITION, CONDITION | {"variable": "a:b"}]}), ["001"]),
+        (document(STATIC | {"actions": ["fakesvc:DoThing", "fakesvc:N"]}), ["001"]),
+        (document({"effect": "Deny", "not_actions": ["fakesvc:N"]}), ["001"]),
+        (document({"effect": "Deny", "not_actions": ["${var.a}"]}), ["004"]),
         (document(STATIC, count=2), []),
         ({"data": {iam.DOCUMENT: {"d": [{"statement": {"actions": []}}]}}}, ["004"]),
         ({"data": {iam.DOCUMENT: {"d": [{}, {}]}}}, ["004"]),
@@ -153,11 +162,21 @@ def test_the_literals_of_a_policy_document_in_the_code(
     assert all(f.message.startswith("data.aws_iam_policy_document.d: ") for f in findings)
 
 
+def test_every_block_of_every_file_is_checked() -> None:
+    good, bad = [{"statement": [STATIC]}], [{"statement": [STATIC | {"actions": ["fakesvc:N"]}]}]
+    files = {"a.tf": {"data": {iam.DOCUMENT: {"d": good}}}}
+    files["b.tf"] = {"data": {iam.DOCUMENT: {"d": good, "e": bad}}}
+    count, findings = iam.code_findings("aws/m", REFERENCE, files)
+    assert count == 3 and [(f.path, f.message[:32]) for f in findings] == [
+        ("b.tf", "data.aws_iam_policy_document.e: ")
+    ]
+
+
 def test_a_type_without_its_entry_is_a_finding() -> None:
     body: dict[str, Any] = {
         "resource": {"aws_s3_bucket": {"b": [{}]}, "aws_new": {"n": [{}]}, "scaleway_x": {}}
     }
-    [finding] = iam.unclassified("aws/m", {"main.tf": body})
+    [finding] = iam.unclassified("aws/m", {"a.tf": {"resource": {}}, "main.tf": body})
     assert (finding.code, finding.path) == ("MODULE-IAM-003", "main.tf")
     assert "aws_new" in finding.message
 
@@ -213,6 +232,7 @@ BUCKET_UNKNOWN = change("b", {"bucket": "x"}, UNKNOWN, "aws_s3_bucket")  # not s
 def test_a_known_document_is_checked_once_for_its_address() -> None:
     good = change("p", {"policy": GOOD})
     assert planned(line(REAL, good, BUCKET_UNKNOWN), line(REAL, good), line(REAL)) == (1, [])
+    assert planned(line(MOCK, good))[0] == 0  # a mock or an override counts nothing (W1)
     bad = change("p", {"policy": doc(DENY | {"Action": "fakesvc:Nope"})})
     assert planned(line(REAL, bad, BUCKET_UNKNOWN)) == (
         1,
@@ -231,7 +251,7 @@ def test_a_known_document_is_checked_once_for_its_address() -> None:
         ([line(REAL, change("p", {"policy": None}))], "planned null in every run"),
         ([line(REAL, change("p", {}))], "p policy is in neither after nor after_unknown"),
         ([line(REAL, change("p", {"policy": "{}"}))], "p policy is not a policy document"),
-        ([line(MOCK, change("p", {"policy": doc()}))], "planned never"),
+        ([line(MOCK, change("p", {"policy": GOOD}))], "planned never"),  # W1, W16
         ([line(REAL)], "planned never"),  # refresh-only: nothing planned
         ([line(REAL, change("q", {"policy": GOOD}))], "q is planned, but its block in the code"),
         ([line(REAL).replace('{"planned_values": {}}', "[]")], "a test_plan line"),
@@ -247,6 +267,7 @@ def test_null_in_one_run_and_a_document_in_another_passes() -> None:
     code = CODE | {"main.tf": {"resource": {P: {"p": [{"policy": None}]}}}}  # policy = null
     null, good = change("p", {"policy": None}), change("p", {"policy": GOOD})
     assert planned(line(REAL, null), line(REAL, good), code=code) == (1, [])
+    assert planned(line(REAL, good), line(REAL, null), code=code) == (1, [])
     assert planned(line(REAL, null), code=code)[1] == [
         "002 : aws_s3_bucket_policy.p policy is set in the code, but planned null in every run "
         "by a test file with the aws provider"
@@ -259,3 +280,14 @@ def test_a_policy_document_block_without_a_checked_document_is_a_finding() -> No
         "002 : 1 aws_iam_policy_document blocks, and no planned document was checked"
     ]
     assert planned(line(REAL), code={"main.tf": {}}) == (0, [])
+
+
+def test_a_block_in_two_files_is_not_readable() -> None:
+    # S-B2: the second (type, name) never hides the policy of the first (fail-closed).
+    twice = {"a.tf": POLICY, "b.tf": {"resource": {P: {"p": [{}]}}}}
+    bad = change("p", {"policy": doc(DENY | {"Action": "fakesvc:Nope"})})
+    for code in (twice, dict(reversed(twice.items()))):
+        [finding] = planned(line(REAL, bad), code=code)[1]
+        assert finding.endswith(
+            "aws_s3_bucket_policy.p is planned, but its block in the code is not readable"
+        )

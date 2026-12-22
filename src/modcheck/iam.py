@@ -237,12 +237,12 @@ def real_files(test_files: Parsed) -> set[str]:
 
 def _set_in_code(code_files: Parsed) -> dict[tuple[str, str], frozenset[str] | None]:
     """(type, name) -> the classified attributes its block sets, as keys present even with
-    null (W19); None when the block is not one object (W20)."""
+    null (W19); None when the block is not one object (W20) or is in two files (S-B2)."""
     found: dict[tuple[str, str], frozenset[str] | None] = {}
     for body in code_files.values():
         for kind, attributes in POLICY_ATTRIBUTES.items():
             for name, block in _named(body, "resource", kind) if attributes else ():
-                keys = set(block) if isinstance(block, dict) else None
+                keys = set(block) if isinstance(block, dict) and (kind, name) not in found else None
                 found[kind, name] = None if keys is None else frozenset(keys & set(attributes))
     return found
 
