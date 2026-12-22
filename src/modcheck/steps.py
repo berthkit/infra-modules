@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,9 @@ from modcheck.tools import CAPABILITIES, TFLINT_CONFIG
 INIT = ("init", "-backend=false", "-get=false", "-lockfile=readonly", "-input=false", "-no-color")
 SUMMARY = ("failed", "parsing_errors", "resource_count")
 NO_REASON = {"", "No comment provided"}
-LATER = ("tofu test", "tflint", "checkov", "conftest verify")
+LATER = ("tofu test", "iam", "tflint", "checkov", "conftest verify")
+# The stdout of a passed tofu test -verbose -> the text of its STEP line and the findings.
+Planned = Callable[[str], tuple[str, list[Finding]]]
 _TESTS_RAN = re.compile(r"^[1-9][0-9]* tests?, ", re.MULTILINE)
 
 
@@ -41,7 +44,7 @@ class Steps:
             self.findings.append(Finding(self.key, "MODULE-TOOL-001", "", message))
         return result
 
-    def all(self, copy: Path, neutral: Path, runs: int, managed: int) -> None:
+    def all(self, copy: Path, neutral: Path, runs: int, managed: int, iam: Planned) -> None:
         tofu = self.tools["tofu"]
         first = (
             ("tofu fmt", ("fmt", "-check", "-recursive", "-no-color"), 60.0),
@@ -53,7 +56,7 @@ class Steps:
                 for later in [*(step[0] for step in first[index + 1 :]), *LATER]:
                     self.lines.append(f"SKIP {self.key}: {later} (after {name} failed)")
                 return  # the later steps need what failed
-        test = self.run("tofu test", [*tofu, "test", "-json", "-no-color"], copy, 600.0)
+        test = self.run("tofu test", [*tofu, "test", "-json", "-verbose", "-no-color"], copy, 600.0)
         passed = passed_runs(test.stdout)
         self.lines[-1] += f", {passed}/{runs} runs passed"
         if test.code != 0:  # the diagnostics, not the raw lines with their time stamps
@@ -66,6 +69,12 @@ class Steps:
         if (copy / "errored_test.tfstate").exists():
             message = "tofu test left errored_test.tfstate: a run applied something"
             self.findings.append(Finding(self.key, "MODULE-TEST-004", "", message))
+        if test.code == 0:  # the plans of a failed tofu test are not checked (Z1.4.1c, D9)
+            text, found = iam(test.stdout)  # the stdout (secrets too) stays in memory (W18)
+            self.lines.append(f"STEP {self.key}: {text}")
+            self.findings += found
+        else:
+            self.lines.append(f"SKIP {self.key}: iam (after tofu test failed)")
         tflint = [*self.tools["tflint"], "--config", str(TFLINT_CONFIG), "--no-color"]
         self.simple("tflint", [*tflint, "--format", "compact"], copy, 180.0)
         checkov = [*self.tools["checkov"], "-d", str(copy), "--framework", "terraform"]

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -104,11 +105,12 @@ def test_fetch_writes_each_file_and_its_meta(tmp_path: Path) -> None:
 
 def test_prepare_removes_only_names_it_could_have_written(tmp_path: Path) -> None:
     folder = prepared(tmp_path)
-    for name in ("kms.json", "kms.meta.json", ".kms.json.tmp", "notes.txt"):
+    for name in ("kms.json", "kms.meta.json", ".kms.json.tmp", "notes.txt", "kms.json.bak"):
         (folder / name).write_text("x", encoding="utf-8")  # kms: a service off the list
     prepared(tmp_path)
     found = sorted(p.name for p in folder.iterdir())
-    assert found == sorted([*reference.expected(SERVICES), "notes.txt"])
+    assert found == sorted([*reference.expected(SERVICES), "kms.json.bak", "notes.txt"])
+    (folder / "kms.json.bak").unlink()  # not a whole name of prepare: kept
     with pytest.raises(ToolError, match=r"\(extra: notes\.txt; missing: -\); remove the extra"):
         load(tmp_path, SERVICES)  # prepare keeps notes.txt: rerunning it alone would not help
     (folder / "fakesvc.meta.json").replace(folder / "notes.txt")
@@ -142,6 +144,12 @@ def test_a_linked_folder_or_temporary_file_is_refused(tmp_path: Path) -> None:
     os.link(victim / "notes.txt", folder / ".fakesvc.json.tmp")  # a hard link out of the cache
     with pytest.raises(ToolError, match=r"\.fakesvc\.json\.tmp is a link; remove it"):
         fetch(other, SERVICES, server())
+    os.link(victim / "notes.txt", meta := folder / ".fakesvc.meta.json.tmp")
+    (folder / ".fakesvc.json.tmp").rename(tmp_path / "aside")
+    with pytest.raises(ToolError, match=r"\.fakesvc\.meta\.json\.tmp is a link; remove it"):
+        fetch(other, SERVICES, server())
+    meta.unlink()
+    (tmp_path / "aside").rename(folder / ".fakesvc.json.tmp")
     reference._write(folder / "fakesvc.json", b"{}")  # past the check: a new file, no link
     assert (victim / "notes.txt").read_text(encoding="utf-8") == "keep"
     (folder / "fakesvc.json").unlink()
@@ -149,7 +157,7 @@ def test_a_linked_folder_or_temporary_file_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ToolError, match=r"^cannot write in .*Error\); remove it and run"):
         fetch(other, SERVICES, server())
     (folder / ".fakesvc.json.tmp").unlink(missing_ok=True)
-    with pytest.raises(ToolError, match=r"^service-reference/fakesvc.json: \w+Error; run modcheck"):
+    with pytest.raises(ToolError, match=r"^service-reference/fakesvc.json is not a file of"):
         load(other, SERVICES)
 
 
@@ -160,6 +168,7 @@ BAD = {
     "a long header": (URLS[1], {"Last-Modified": "x" * 129}, "no Last-Modified of the expected"),
     "an empty header": (URLS[1], {"ETag": ""}, "no ETag of the expected form"),
     "a forged etag": (URLS[0], {"ETag": '"e1 sha256 0 fetched 2099-01-01"'}, "no ETag of the"),
+    "an etag with more": (URLS[0], {"ETag": '"e1" x'}, "no ETag of the expected form"),
     "another date form": (URLS[0], {"Last-Modified": "2026-12-08T19:02:04Z"}, "no Last-Mod"),
 }
 
@@ -387,3 +396,29 @@ def test_the_cache_is_never_inside_the_repository(
     for cache, tree in ((link / "cache", repo), (repo / "cache", link)):  # each side resolved
         with pytest.raises(ToolError, match="is inside"):
             outside(cache, tree)
+    for tree in (tmp_path / "c" / reference.DIRECTORY, tmp_path / "c/service-reference/x"):
+        with pytest.raises(ToolError, match=r"is inside .*reference; use another --cache"):
+            outside(tmp_path / "c", tree)  # F-1: prepare writes and cleans in that folder
+
+
+@pytest.mark.parametrize("name", ["fakesvc.json", "fakesvc.meta.json"])
+@pytest.mark.parametrize("kind", ["large", "symlink", "fifo"])
+def test_load_reads_only_small_files_and_never_through_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, name: str
+) -> None:
+    file = prepared(tmp_path) / name
+    if kind == "large":
+        monkeypatch.setattr(reference, "MAX_BYTES", file.stat().st_size - 1)
+    else:
+        file.rename(tmp_path / "real")
+        if kind == "symlink":
+            try:
+                file.symlink_to(tmp_path / "real")
+            except OSError:
+                pytest.skip("this account cannot create symbolic links")
+        elif sys.platform == "win32":
+            pytest.skip("no FIFO on Windows")
+        else:
+            os.mkfifo(file)  # a read would wait for a writer forever
+    with pytest.raises(ToolError, match=rf"/{re.escape(name)} is not a file of at most \d+ by"):
+        load(tmp_path, SERVICES)
