@@ -10,6 +10,13 @@ The rest of this page is for maintainers. Code, comments, messages, commits and 
 - Run the checks of [README.md](README.md#development) with `--locked`; CI runs the same on Linux and Windows (macOS on arm64 runs weekly and by hand in `macos-weekly.yml`, outside `ci-ok`; a red run is fixed before the next merge), and the tool tests with `--require-tools`, so a skipped tool test fails the run.
 - Files have LF line endings. Never commit secrets, state or plan files.
 
+## What may be public
+
+- Examples and fixtures are synthetic, with labels in the place of identifiers. They are never an export of a real account.
+- The scenarios in `evals/` are a public set.
+- Descriptions of pull requests and messages of commits hold no name of a client and nothing of a contract.
+- A weakness of code that is already public is not described in the repository, a pull request, a commit or a comment before its fix is released. The commit of the fix names the change of behaviour.
+
 ## Merging
 
 1. **Only with a green `ci-ok` on the current commit of the PR.** It is the one required check of `main`, and it is red when `lint` or `test` is red, cancelled or skipped (`.github/scripts/ci_ok.py`).
